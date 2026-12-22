@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<tool id="multiomics" name="Multiomics" version="0.1.0" python_template_version="3.5"
+<tool id="multiomics" name="Multiomics" version="0.2.0" python_template_version="3.5"
       profile="23.0">
 
     <description>Integrated multi-omics analysis (genomics, transcriptomics, epigenomics)</description>
@@ -7,7 +7,7 @@
     <requirements>
         <!-- The multiomics binary must be on the PATH.  Galaxy can satisfy
              this via a conda package or a Docker/Singularity container. -->
-        <requirement type="package" version="0.1.0">multiomics</requirement>
+        <requirement type="package" version="0.2.0">multiomics</requirement>
     </requirements>
 
     <version_command>multiomics --version</version_command>

@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.2.0
+
+Results of 0.1.0 should be recomputed: several of its analyses were wrong.
+
+### Corrected
+
+- Epigenetic clock: the coefficients in 0.1.0 were not those of Horvath (2013). The published ones are used now.
+- Polygenic scores: the built-in variant table of 0.1.0 was not taken from published scores and is gone. Pass a PGS Catalog scoring file with `--prs-scores`.
+- GSEA p-values, correlation between modalities, sample PCA and joint factors.
+- Somatic calling from tumor/normal BAM files, which could not find real mutations.
+- Gene counting from BAM files: reads near nested genes, introns, read pairs and the reported assignment rate.
+- Single-cell size factors, clustering and UMAP. Results are now the same on every run.
+- Human VCF files with `chr` names are no longer taken for mouse.
+- mzML files with shared parameter groups. Damaged files and MS-Numpress compression are reported as errors.
+- The Python package can be imported; the Nextflow workflow and JSON-only runs of the Snakemake workflow work.
+
+### Added
+
+- Methylation input as bedGraph, BED6, Bismark coverage or bedMethyl, and gzip for all text inputs.
+- `--prs-scores`, `--sample`, `--include-filtered`, `--chronological-age`, `--strandedness`, `--control-samples`, `--case-samples` and `--leiden-resolution`.
+- Result tables: `differential_expression.tsv`, `gene_counts.tsv`, `single_cells.tsv`, `psms.tsv` and `somatic.vcf`.
+- A version that runs [in the browser](https://diladeniz.github.io/multiomics/).
+- Mutational signatures over 96 channels and the MSIseq rule, with `--reference`.
+
+### Changed
+
+- New HTML report.
+- The Python package and the MultiQC plugin are now named `multiomics_py` and `multiqc_multiomics`.
+- Every input is optional. If one analysis fails, the others still run and the exit status is 1.
+- Analyses that did not run are absent from the JSON file instead of filled with zeros.
+- The report follows the light or dark setting of the reader's system unless `color_scheme` is set.
+- Findings no longer suggest treatments.
+- Building needs Rust 1.91 or newer.

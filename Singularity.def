@@ -3,7 +3,7 @@ From: debian:bookworm-slim
 
 %labels
     Author DilaDeniz
-    Version 0.1.0
+    Version 0.2.0
     Description Multiomics — multi-omics analysis tool
 
 %post

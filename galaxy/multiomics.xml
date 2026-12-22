@@ -1,96 +1,51 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!--
-    multiomics.xml — Galaxy tool wrapper for Multiomics
-
-    Place this file (and the companion tool_data_table_conf.xml.sample if
-    required) in your Galaxy tool directory and restart the server, or add
-    it to a Tool Shed repository.
-
-    Tool id:      multiomics
-    Version:      0.1.0
-    Name:         Multiomics
-    Author:       Multiomics Contributors
-    Repository:   https://github.com/diladeniz/multiomics
-    License:      Apache-2.0
--->
 <tool id="multiomics" name="Multiomics" version="0.1.0" python_template_version="3.5"
       profile="23.0">
 
     <description>Integrated multi-omics analysis (genomics, transcriptomics, epigenomics)</description>
 
-    <!-- ================================================================
-         Requirements
-         ================================================================ -->
     <requirements>
         <!-- The multiomics binary must be on the PATH.  Galaxy can satisfy
              this via a conda package or a Docker/Singularity container. -->
         <requirement type="package" version="0.1.0">multiomics</requirement>
     </requirements>
 
-    <!-- ================================================================
-         Version command — used by Galaxy to record the tool version in
-         job metadata and to check for version mismatches.
-         ================================================================ -->
     <version_command>multiomics --version</version_command>
 
-    <!-- ================================================================
-         Command block (Cheetah templating)
-         ================================================================ -->
     <command detect_errors="exit_code"><![CDATA[
-## Create a writable output directory inside the job working directory.
-mkdir -p "\$TMPDIR/multiomics_out" &&
-
 multiomics
-    --genomics        '$genomics'
+#if $genomics
+    --genomics '$genomics'
+#end if
+#if $transcriptomics
     --transcriptomics '$transcriptomics'
-    --epigenomics     '$epigenomics'
-
-#if $optional_inputs.atac:
+#end if
+#if $epigenomics
+    --epigenomics '$epigenomics'
+#end if
+#if $optional_inputs.reference
+    --reference '$optional_inputs.reference'
+#end if
+#if $optional_inputs.atac
     --atac '$optional_inputs.atac'
 #end if
-
-#if $optional_inputs.cnv:
+#if $optional_inputs.cnv
     --cnv '$optional_inputs.cnv'
 #end if
-
-#if $optional_inputs.gmt:
+#if $optional_inputs.gmt
     --gmt '$optional_inputs.gmt'
 #end if
-
-    --output   "\$TMPDIR/multiomics_out"
-    --threads  $threads
-
-#if $raw_counts:
-    --raw-counts
-#end if
-
-#if $json_only:
-    --json
-#end if
-
-#if $no_ml:
-    --no-ml
-#end if
-
-&&
-
-## Copy outputs to Galaxy dataset paths.
-## The HTML report may be absent when --json-only is set.
-#if not $json_only:
-cp "\$TMPDIR/multiomics_out/report.html" '$output_html' &&
-#end if
-cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
+    $raw_counts $json_only $no_ml
+    --no-tui
+    --threads "\${GALAXY_SLOTS:-4}"
+    --output out
     ]]></command>
 
-    <!-- ================================================================
-         Inputs
-         ================================================================ -->
     <inputs>
-
-        <!-- ── Required modality inputs ─────────────────────────────── -->
 
         <param name="genomics"
                type="data"
+               optional="true"
                format="vcf,vcf_bgzip"
                label="Genomics VCF"
                help="Variant Call Format file (plain or bgzipped) containing SNPs and indels.
@@ -98,6 +53,7 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
 
         <param name="transcriptomics"
                type="data"
+               optional="true"
                format="tabular,tsv"
                label="Transcriptomics expression matrix (TSV)"
                help="Tab-separated expression matrix. The first row must contain sample names;
@@ -106,15 +62,22 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
 
         <param name="epigenomics"
                type="data"
+               optional="true"
                format="bed"
                label="Epigenomics methylation BED"
                help="BED file with CpG methylation values. Supported formats:
-                     ENCODE bisulfite BED (columns 1-11) or a simple 4-column BED
-                     (chrom, start, end, methylation_pct)." />
-
-        <!-- ── Optional inputs (conditional section) ─────────────────── -->
+                     bedGraph, BED6 with a 0-1000 score, Bismark coverage and
+                     ENCODE bedMethyl / modkit." />
 
         <section name="optional_inputs" title="Optional additional inputs" expanded="false">
+
+            <param name="reference"
+                   type="data"
+                   format="fasta,fasta.gz"
+                   optional="true"
+                   label="Reference genome (FASTA)"
+                   help="The assembly the variants were called on. Enables the 96-channel
+                         mutational signatures and the reference-based MSI and HRD measures." />
 
             <param name="atac"
                    type="data"
@@ -122,17 +85,15 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
                    optional="true"
                    label="ATAC-seq peaks (ENCODE narrowPeak / BED6+4)"
                    help="Open chromatin peaks from ATAC-seq in ENCODE narrowPeak format.
-                         When provided, peak-level chromatin accessibility is integrated
-                         with the methylation and expression data." />
+                         Summarised per chromosome." />
 
             <param name="cnv"
                    type="data"
                    format="vcf,vcf_bgzip"
                    optional="true"
                    label="Copy-number variation VCF"
-                   help="VCF file with a CN INFO field (integer copy number per variant).
-                         Used to annotate high-impact variants with their local copy-number
-                         context." />
+                   help="VCF file with copy-number calls (CN, LOG2 or SVTYPE).
+                         Gives ploidy, altered genome fraction and strong changes per gene." />
 
             <param name="gmt"
                    type="data"
@@ -140,25 +101,14 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
                    optional="true"
                    label="Custom GMT pathway file"
                    help="Gene set file in GMT format (tab-delimited: name, description, gene1, gene2, …).
-                         Overrides the built-in KEGG pathway gene sets for enrichment analysis." />
+                         Tested in addition to the built-in pathway lists." />
 
         </section>
 
-        <!-- ── Analysis parameters ──────────────────────────────────── -->
-
-        <param name="threads"
-               type="integer"
-               value="4"
-               min="1"
-               max="128"
-               label="CPU threads"
-               help="Number of parallel worker threads.  Set to the number of CPU cores
-                     allocated to this Galaxy job for best performance." />
-
         <param name="raw_counts"
                type="boolean"
-               truevalue="true"
-               falsevalue="false"
+               truevalue="--raw-counts"
+               falsevalue=""
                checked="false"
                label="Treat transcriptomics input as raw counts"
                help="When enabled, Multiomics applies DESeq2-style size-factor
@@ -167,8 +117,8 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
 
         <param name="json_only"
                type="boolean"
-               truevalue="true"
-               falsevalue="false"
+               truevalue="--json"
+               falsevalue=""
                checked="false"
                label="JSON output only (skip HTML report)"
                help="Emit only the MultiQC-compatible JSON file.  The HTML report will
@@ -177,42 +127,36 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
 
         <param name="no_ml"
                type="boolean"
-               truevalue="true"
-               falsevalue="false"
+               truevalue="--no-ml"
+               falsevalue=""
                checked="false"
-               label="Skip ML integration (PCA and correlation matrix)"
-               help="Disable the principal-component analysis and Pearson cross-modality
-                     correlation matrix.  Speeds up the run when statistical integration
-                     is not required." />
+               label="Skip correlations and joint factor analysis"
+               help="Leave out the Spearman correlation between modalities and the
+                     joint factor analysis." />
 
     </inputs>
 
-    <!-- ================================================================
-         Outputs
-         ================================================================ -->
     <outputs>
 
         <data name="output_html"
               format="html"
+              from_work_dir="out/report.html"
               label="${tool.name} on ${on_string}: HTML report">
             <filter>not json_only</filter>
         </data>
 
         <data name="output_json"
               format="json"
+              from_work_dir="out/multiqc_multiomics.json"
               label="${tool.name} on ${on_string}: MultiQC JSON" />
 
     </outputs>
 
-    <!-- ================================================================
-         Tests
-         ================================================================ -->
     <tests>
         <test expect_num_outputs="2">
-            <param name="genomics"        value="sample.vcf" />
-            <param name="transcriptomics" value="expression.tsv" />
-            <param name="epigenomics"     value="methylation.bed" />
-            <param name="threads"         value="2" />
+            <param name="genomics"        value="minimal.vcf" />
+            <param name="transcriptomics" value="minimal.tsv" />
+            <param name="epigenomics"     value="minimal.bed" />
             <param name="raw_counts"      value="false" />
             <param name="json_only"       value="false" />
             <param name="no_ml"           value="true" />
@@ -234,10 +178,9 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
         </test>
         <test expect_num_outputs="1">
             <!-- JSON-only mode should not produce an HTML output -->
-            <param name="genomics"        value="sample.vcf" />
-            <param name="transcriptomics" value="expression.tsv" />
-            <param name="epigenomics"     value="methylation.bed" />
-            <param name="threads"         value="1" />
+            <param name="genomics"        value="minimal.vcf" />
+            <param name="transcriptomics" value="minimal.tsv" />
+            <param name="epigenomics"     value="minimal.bed" />
             <param name="json_only"       value="true" />
             <param name="no_ml"           value="true" />
             <output name="output_json">
@@ -248,9 +191,6 @@ cp "\$TMPDIR/multiomics_out/multiqc_multiomics.json" '$output_json'
         </test>
     </tests>
 
-    <!-- ================================================================
-         Help
-         ================================================================ -->
     <help><![CDATA[
 .. class:: infomark
 
@@ -270,24 +210,22 @@ pipeline and then performs cross-modality integration:
   histogram; and tallies variants per chromosome.
 
 * **Transcriptomics** — reads a genes × samples expression matrix, counts
-  expressed genes (TPM ≥ 1), identifies top-expressed genes, and optionally
-  performs differential expression analysis when raw counts are provided.
+  expressed genes (TPM ≥ 1), and tests differential expression (Welch t-test
+  on TPM, negative-binomial model on raw counts).
 
 * **Epigenomics** — parses a BED methylation file to compute global and
   per-chromosome methylation percentages, detects CpG islands, and flags
   hyper- and hypomethylated regions.
 
-* **Integration** — computes a Pearson cross-modality correlation matrix and
-  a PCA projection of the three modalities; performs pathway enrichment
-  analysis against built-in KEGG gene sets (or a custom GMT file); and
-  generates plain-English biological insights ranked by severity.
+* **Integration** — correlates the modalities across genes (Spearman), fits joint
+  factors, tests pathway enrichment against built-in core gene lists and a
+  custom GMT file, and lists notable findings by severity.
 
 -----
 
 **Outputs**
 
-* **HTML report** — an interactive self-contained HTML file with tables,
-  charts, and insights (omitted when *JSON only* is enabled).
+* **HTML report** — a self-contained HTML file with tables, charts and findings (omitted when *JSON only* is enabled).
 
 * **MultiQC JSON** — a ``multiqc_multiomics.json`` file compatible with the
   ``multiqc_multiomics`` MultiQC plugin, which can aggregate results from
@@ -304,7 +242,7 @@ pipeline and then performs cross-modality integration:
 +---------------------+-----------------------------------------------------------+
 | Transcriptomics TSV | Genes × samples matrix; values are TPM or raw counts      |
 +---------------------+-----------------------------------------------------------+
-| Epigenomics BED     | ENCODE bisulfite BED or 4-column chrom/start/end/meth_pct |
+| Epigenomics BED     | bedGraph, BED6, Bismark coverage or bedMethyl             |
 +---------------------+-----------------------------------------------------------+
 | ATAC-seq peaks      | *(Optional)* ENCODE narrowPeak format                     |
 +---------------------+-----------------------------------------------------------+
@@ -317,10 +255,6 @@ pipeline and then performs cross-modality integration:
 
 **Parameters**
 
-*CPU threads*
-    Increasing threads linearly reduces wall-clock time for large inputs.
-    Match this to the number of cores allocated to the Galaxy job.
-
 *Treat as raw counts*
     Enable when the expression matrix contains integer read counts rather
     than pre-normalised TPM/RPKM values.  Multiomics will apply
@@ -331,9 +265,8 @@ pipeline and then performs cross-modality integration:
     an interactive terminal, or when the JSON will be aggregated by
     MultiQC.
 
-*Skip ML integration*
-    Disable PCA and cross-modality correlation.  Speeds up runs where
-    statistical integration is not needed.
+*Skip correlations and joint factor analysis*
+    Leaves out the statistics that relate the modalities to each other.
 
 -----
 
@@ -357,12 +290,5 @@ the Nextflow / Snakemake workflow wrappers.
 
 .. _Multiomics repository: https://github.com/diladeniz/multiomics
     ]]></help>
-
-    <!-- ================================================================
-         Citations
-         ================================================================ -->
-    <citations>
-        <citation type="doi">10.5281/zenodo.placeholder</citation>
-    </citations>
 
 </tool>

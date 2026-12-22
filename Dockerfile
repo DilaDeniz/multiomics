@@ -1,7 +1,7 @@
 # ── Build stage ───────────────────────────────────────────────────────────────
 # Full Rust toolchain image used only for compilation; kept out of the final
 # image to minimise attack surface and layer size.
-FROM rust:1.77-slim AS builder
+FROM rust:1.91-slim-bookworm AS builder
 WORKDIR /build
 
 # Install C compiler required by mimalloc and any crate with a build.rs that
@@ -18,12 +18,11 @@ COPY . .
 ARG RUSTFLAGS="-C target-cpu=x86-64-v3"
 ENV RUSTFLAGS=${RUSTFLAGS}
 
-# Build only the CLI binary; exclude multiomics_py (cdylib requires Python headers).
-RUN cargo build --release --bin multiomics --workspace --exclude multiomics_py
+# Only the command-line tool; the Python and browser packages are not needed.
+RUN cargo build --release --locked -p multiomics
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-# Minimal Debian image — only ca-certificates is needed for HTTPS access in
-# potential future network features.
+# procps provides `ps`, which Nextflow needs to collect task metrics.
 FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="Multiomics" \
@@ -33,7 +32,7 @@ LABEL org.opencontainers.image.title="Multiomics" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
+    procps \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/multiomics /usr/local/bin/multiomics

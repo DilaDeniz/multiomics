@@ -1,211 +1,62 @@
-"""
-Snakefile — Multiomics Snakemake workflow
-=============================================
+"""Run multiomics on every sample of the config file, then MultiQC.
 
-Runs the ``multiomics`` binary and, optionally, MultiQC to aggregate the JSON
-output into a MultiQC HTML report.
+    snakemake -s workflows/Snakefile --configfile config.yaml --cores 8
 
-Quick start
------------
-1. Copy ``config.yaml`` and fill in the paths for your sample(s).
-2. Execute (dry-run first)::
-
-       snakemake --configfile config.yaml -n
-       snakemake --configfile config.yaml --cores 8
-
-Configuration keys (see config.yaml for full schema)
-------------------------------------------------------
-Required:
-  samples:
-    <name>:
-      genomics:        path/to/sample.vcf[.gz]
-      transcriptomics: path/to/counts.tsv
-      epigenomics:     path/to/methylation.bed
-
-Optional per-sample:
-  samples.<name>.atac:      path to ENCODE narrowPeak BED
-  samples.<name>.cnv:       path to VCF with CN INFO field
-  samples.<name>.gmt:       path to GMT pathway file
-
-Global optional:
-  output_dir:       base output directory (default: "multiomics_out")
-  threads:          worker threads per sample (default: all cores)
-  raw_counts:       treat transcriptomics input as raw counts (default: false)
-  json_only:        emit JSON only, no HTML/TUI (default: false)
-  no_ml:            skip PCA and correlation (default: false)
-  run_multiqc:      aggregate outputs with MultiQC (default: true)
-  multiqc_config:   optional path to a multiqc_config.yaml
+See config.yaml next to this file for the settings.
 """
 
-import os
-from pathlib import Path
+INPUTS = ["genomics", "transcriptomics", "epigenomics", "reference", "atac", "cnv", "gmt"]
 
-# ---------------------------------------------------------------------------
-# Configuration defaults
-# ---------------------------------------------------------------------------
-
-configfile: "config.yaml"
-
-OUTPUT_DIR   = config.get("output_dir",  "multiomics_out")
-THREADS      = config.get("threads",     workflow.cores)
-RAW_COUNTS   = config.get("raw_counts",  False)
-JSON_ONLY    = config.get("json_only",   False)
-NO_ML        = config.get("no_ml",       False)
-RUN_MULTIQC  = config.get("run_multiqc", True)
-MULTIQC_CFG  = config.get("multiqc_config", None)
-
-SAMPLES = config.get("samples", {})
-
+SAMPLES = config.get("samples") or {}
 if not SAMPLES:
-    raise ValueError(
-        "No samples defined in the config file. "
-        "Add at least one entry under the 'samples' key."
-    )
+    raise ValueError("No samples: pass --configfile with a 'samples' section")
+for name, files in SAMPLES.items():
+    unknown = set(files) - set(INPUTS)
+    if unknown:
+        raise ValueError(f"Sample '{name}': unknown inputs {sorted(unknown)}")
 
-# ---------------------------------------------------------------------------
-# Helper — build CLI flag string from a boolean config value
-# ---------------------------------------------------------------------------
+OUT = config.get("output_dir") or "multiomics_out"
+JSON_ONLY = bool(config.get("json_only"))
+FLAGS = [flag for key, flag in [("raw_counts", "--raw-counts"), ("json_only", "--json"), ("no_ml", "--no-ml")]
+         if config.get(key)]
 
-def flag(value: bool, arg: str) -> str:
-    return arg if value else ""
-
-
-def opt_path(sample_cfg: dict, key: str, arg: str) -> str:
-    """Return '--arg path' if the key exists in the sample config."""
-    p = sample_cfg.get(key)
-    return f"{arg} {p}" if p else ""
-
-
-# ---------------------------------------------------------------------------
-# Target rule
-# ---------------------------------------------------------------------------
 
 rule all:
-    """Default target: produce JSON + HTML for every sample."""
     input:
-        expand(
-            os.path.join(OUTPUT_DIR, "{sample}", "multiqc_multiomics.json"),
-            sample=SAMPLES,
-        ),
-        expand(
-            os.path.join(OUTPUT_DIR, "{sample}", "report.html"),
-            sample=SAMPLES,
-        ) if not JSON_ONLY else [],
-        os.path.join(OUTPUT_DIR, "multiqc_report", "multiqc_report.html")
-            if RUN_MULTIQC else [],
+        expand(f"{OUT}/{{sample}}/multiqc_multiomics.json", sample=SAMPLES),
+        f"{OUT}/multiqc/multiqc_report.html" if config.get("run_multiqc", True) else [],
 
-
-# ---------------------------------------------------------------------------
-# Rule: multiomics — run the main analysis binary
-# ---------------------------------------------------------------------------
 
 rule multiomics:
-    """
-    Run Multiomics for a single sample.
-
-    Inputs
-    ------
-    genomics        : VCF (gzipped or plain)
-    transcriptomics : Expression matrix TSV
-    epigenomics     : BED methylation file
-
-    Outputs
-    -------
-    json   : multiqc_multiomics.json (always produced)
-    html   : report.html           (unless --json flag is set)
-    """
     input:
-        genomics        = lambda wc: SAMPLES[wc.sample]["genomics"],
-        transcriptomics = lambda wc: SAMPLES[wc.sample]["transcriptomics"],
-        epigenomics     = lambda wc: SAMPLES[wc.sample]["epigenomics"],
-        # Optional inputs resolved to empty string when absent so that
-        # Snakemake does not require them as actual file dependencies.
-        atac  = lambda wc: SAMPLES[wc.sample].get("atac",  []),
-        cnv   = lambda wc: SAMPLES[wc.sample].get("cnv",   []),
-        gmt   = lambda wc: SAMPLES[wc.sample].get("gmt",   []),
+        lambda wc: [SAMPLES[wc.sample][k] for k in INPUTS if SAMPLES[wc.sample].get(k)],
     output:
-        json  = os.path.join(OUTPUT_DIR, "{sample}", "multiqc_multiomics.json"),
-        html  = os.path.join(OUTPUT_DIR, "{sample}", "report.html"),
+        json=f"{OUT}/{{sample}}/multiqc_multiomics.json",
+        html=[] if JSON_ONLY else f"{OUT}/{{sample}}/report.html",
     params:
-        sample_cfg = lambda wc: SAMPLES[wc.sample],
-        out_dir    = lambda wc: os.path.join(OUTPUT_DIR, wc.sample),
-        threads    = THREADS,
-        raw_counts = flag(RAW_COUNTS, "--raw-counts"),
-        json_only  = flag(JSON_ONLY,  "--json"),
-        no_ml      = flag(NO_ML,      "--no-ml"),
-        atac_arg   = lambda wc: opt_path(SAMPLES[wc.sample], "atac", "--atac"),
-        cnv_arg    = lambda wc: opt_path(SAMPLES[wc.sample], "cnv",  "--cnv"),
-        gmt_arg    = lambda wc: opt_path(SAMPLES[wc.sample], "gmt",  "--gmt"),
-    threads: THREADS
+        files=lambda wc: [a for k in INPUTS if SAMPLES[wc.sample].get(k) for a in (f"--{k}", SAMPLES[wc.sample][k])],
+        flags=FLAGS,
+        extra=config.get("extra_args") or "",
+        dir=lambda wc: f"{OUT}/{wc.sample}",
+    threads: config.get("threads") or workflow.cores
     log:
-        os.path.join(OUTPUT_DIR, "{sample}", "logs", "multiomics.log"),
+        f"{OUT}/logs/{{sample}}.log",
     shell:
-        """
-        mkdir -p {params.out_dir}/logs
-
-        multiomics \\
-            --genomics        {input.genomics}        \\
-            --transcriptomics {input.transcriptomics} \\
-            --epigenomics     {input.epigenomics}     \\
-            {params.atac_arg}                         \\
-            {params.cnv_arg}                          \\
-            {params.gmt_arg}                          \\
-            --output          {params.out_dir}        \\
-            --threads         {params.threads}        \\
-            {params.raw_counts}                       \\
-            {params.json_only}                        \\
-            {params.no_ml}                            \\
-        2>&1 | tee {log}
-        """
+        "multiomics {params.files:q} {params.flags:q} {params.extra} --no-tui"
+        " --threads {threads} --output {params.dir:q} > {log:q} 2>&1"
 
 
-# ---------------------------------------------------------------------------
-# Rule: multiqc — aggregate all JSON outputs into a single MultiQC report
-# ---------------------------------------------------------------------------
-
+# Needs the plugin: pip install ./multiqc_multiomics
 rule multiqc:
-    """
-    Run MultiQC over all Multiomics JSON outputs.
-
-    Requires the ``multiqc_multiomics`` Python plugin to be installed::
-
-        pip install multiqc_multiomics/
-
-    This rule is only included in the DAG when ``run_multiqc: true`` in the
-    config (the default).
-    """
     input:
-        jsons = expand(
-            os.path.join(OUTPUT_DIR, "{sample}", "multiqc_multiomics.json"),
-            sample=SAMPLES,
-        ),
+        expand(f"{OUT}/{{sample}}/multiqc_multiomics.json", sample=SAMPLES),
     output:
-        html = os.path.join(OUTPUT_DIR, "multiqc_report", "multiqc_report.html"),
-        data = directory(os.path.join(OUTPUT_DIR, "multiqc_report", "multiqc_data")),
+        f"{OUT}/multiqc/multiqc_report.html",
     params:
-        search_dirs  = " ".join(
-            os.path.join(OUTPUT_DIR, s) for s in SAMPLES
-        ),
-        out_dir      = os.path.join(OUTPUT_DIR, "multiqc_report"),
-        cfg_flag     = f"--config {MULTIQC_CFG}" if MULTIQC_CFG else "",
+        dirs=expand(f"{OUT}/{{sample}}", sample=SAMPLES),
+        out=f"{OUT}/multiqc",
+        config=["--config", config["multiqc_config"]] if config.get("multiqc_config") else [],
     log:
-        os.path.join(OUTPUT_DIR, "logs", "multiqc.log"),
+        f"{OUT}/logs/multiqc.log",
     shell:
-        """
-        multiqc \\
-            {params.search_dirs}     \\
-            --outdir {params.out_dir} \\
-            --force                   \\
-            {params.cfg_flag}         \\
-        2>&1 | tee {log}
-        """
-
-
-# ---------------------------------------------------------------------------
-# Rule: clean — remove all generated outputs
-# ---------------------------------------------------------------------------
-
-rule clean:
-    """Remove the output directory."""
-    shell:
-        f"rm -rf {OUTPUT_DIR}"
+        "multiqc {params.dirs:q} --outdir {params.out:q} --force {params.config:q} > {log:q} 2>&1"

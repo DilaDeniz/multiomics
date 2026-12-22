@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "multiomics_py"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 description = "Python bindings for Multiomics — fast multi-omics analysis"
 license = { text = "Apache-2.0" }
 keywords = ["bioinformatics", "genomics", "multi-omics", "rust"]

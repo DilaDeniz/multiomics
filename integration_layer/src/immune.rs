@@ -45,6 +45,9 @@ pub struct ImmuneEvasionScore {
 }
 
 /// Compute immune evasion score from transcriptomics gene stats.
+///
+/// This is an exploratory index, not a validated predictor of therapy response.
+/// Returns `None` when no checkpoint gene was measured.
 pub fn compute_immune_evasion(transcr: &TranscriptomicsSummary) -> Option<ImmuneEvasionScore> {
     if transcr.gene_stats.is_empty() {
         return None;
@@ -101,6 +104,11 @@ pub fn compute_immune_evasion(transcr: &TranscriptomicsSummary) -> Option<Immune
         "LOW".to_string()
     };
 
+    // A score without a single checkpoint gene would only restate the defaults.
+    if detected_genes.is_empty() {
+        return None;
+    }
+
     let note = if detected_genes.len() < 3 {
         Some(format!(
             "Only {}/{} checkpoint genes detected — immune evasion score may be unreliable",
@@ -149,12 +157,8 @@ mod tests {
     }
 
     #[test]
-    fn no_checkpoint_genes_present_gives_zero_checkpoint_score() {
-        let summary = summary_with(&[("ACTB", 50.0)]);
-        let result = compute_immune_evasion(&summary).unwrap();
-        assert_eq!(result.checkpoint_score, 0.0);
-        assert_eq!(result.detected_genes.len(), 0);
-        assert_eq!(result.missing_genes.len(), 7);
+    fn no_checkpoint_genes_means_no_score() {
+        assert!(compute_immune_evasion(&summary_with(&[("ACTB", 50.0)])).is_none());
     }
 
     #[test]

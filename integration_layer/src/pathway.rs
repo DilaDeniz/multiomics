@@ -1,17 +1,20 @@
 use ahash::{AHashMap, AHashSet};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
 
 use biomics_core::statistics::{benjamini_hochberg, hypergeometric_pvalue};
 
-/// A KEGG pathway with its associated gene set for enrichment testing.
+/// A built-in pathway with its gene set for enrichment testing.
 pub struct KeggPathway {
     pub id: &'static str,
     pub name: &'static str,
     pub genes: &'static [&'static str],
 }
 
-/// Top-50 KEGG pathways covering cancer, signaling, metabolism, and immune function.
+/// Core genes of 74 cancer, signalling, metabolic and immune pathways.
+///
+/// `hsa…` entries follow the KEGG pathway of that id but hold only 10–17 central
+/// genes each, not the full KEGG membership; the others are curated lists. For
+/// complete collections (MSigDB, Reactome, KEGG) load a GMT file.
 pub static KEGG_PATHWAYS: &[KeggPathway] = &[
     KeggPathway {
         id: "hsa05210",
@@ -25,7 +28,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa05212",
         name: "Pancreatic cancer",
         genes: &[
-            "KRAS", "TP53", "CDKN2A", "SMAD4", "BRCA2", "PALB2", "ATM", "BRAF", "MKK4", "RB1CC1",
+            "KRAS", "TP53", "CDKN2A", "SMAD4", "BRCA2", "PALB2", "ATM", "BRAF", "MAP2K4", "RB1CC1",
         ],
     },
     KeggPathway {
@@ -87,27 +90,15 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "p53 signaling",
         genes: &[
             "TP53", "MDM2", "CDKN1A", "BBC3", "BAX", "CASP3", "CASP9", "APAF1", "CHEK1", "CHEK2",
-            "ATM", "ATR", "GADD45A", "PUMA",
+            "ATM", "ATR", "GADD45A",
         ],
     },
     KeggPathway {
         id: "hsa04210",
         name: "Apoptosis",
         genes: &[
-            "BCL2",
-            "BCL2L1",
-            "BAX",
-            "BAK1",
-            "CASP3",
-            "CASP8",
-            "CASP9",
-            "FADD",
-            "FAS",
-            "TNFRSF10A",
-            "TNFRSF10B",
-            "APAF1",
-            "CYCS",
-            "BID",
+            "BCL2", "BCL2L1", "BAX", "BAK1", "CASP3", "CASP8", "CASP9", "FADD", "FAS", "TNFRSF10A",
+            "TNFRSF10B", "APAF1", "CYCS", "BID",
         ],
     },
     KeggPathway {
@@ -131,7 +122,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "Calcium signaling",
         genes: &[
             "CALM1", "CALM2", "CAMK2A", "CAMK4", "PRKCA", "PRKCB", "PLCB1", "PLCG1", "ATP2A1",
-            "ATP2A2", "RYR1", "RYR2", "IP3R1",
+            "ATP2A2", "RYR1", "RYR2", "ITPR1",
         ],
     },
     KeggPathway {
@@ -146,7 +137,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa04620",
         name: "Toll-like receptor signaling",
         genes: &[
-            "TLR1", "TLR2", "TLR3", "TLR4", "TLR7", "TLR9", "MYD88", "TRIF", "IRF3", "NF-KB1",
+            "TLR1", "TLR2", "TLR3", "TLR4", "TLR7", "TLR9", "MYD88", "TICAM1", "IRF3", "NFKB1",
             "RELA", "TNF", "IL6", "IL12A", "IFNB1",
         ],
     },
@@ -179,7 +170,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "VEGF signaling",
         genes: &[
             "VEGFA", "VEGFB", "VEGFC", "VEGFD", "FLT1", "KDR", "FLT4", "PLCG1", "PIK3CA", "AKT1",
-            "SRC", "FAK1", "MAPK1", "NOS3",
+            "SRC", "PTK2", "MAPK1", "NOS3",
         ],
     },
     KeggPathway {
@@ -211,7 +202,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "Adipocytokine signaling",
         genes: &[
             "ADIPOQ", "ADIPOR1", "ADIPOR2", "PPARA", "PPARG", "LEPR", "LEP", "SOCS3", "IRS1",
-            "PIK3CA", "AKT1", "AMPK", "PRKAA1",
+            "PIK3CA", "AKT1", "PRKAA2", "PRKAA1",
         ],
     },
     KeggPathway {
@@ -226,8 +217,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa00190",
         name: "Oxidative phosphorylation",
         genes: &[
-            "MT-ND1", "MT-ND2", "MT-ND3", "MT-ND4", "MT-ND5", "MT-CO1", "MT-CO2", "MT-CO3",
-            "MT-ATP6", "MT-ATP8", "NDUFS1", "SDHA", "UQCRC1", "COX4I1", "ATP5A1",
+            "MT-ND1", "MT-ND2", "MT-ND3", "MT-ND4", "MT-ND5", "MT-CO1", "MT-CO2", "MT-CO3", "MT-
+            ATP6", "MT-ATP8", "NDUFS1", "SDHA", "UQCRC1", "COX4I1", "ATP5F1A",
         ],
     },
     KeggPathway {
@@ -235,7 +226,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "Glycolysis / Gluconeogenesis",
         genes: &[
             "HK1", "HK2", "GPI", "PFKM", "ALDOA", "GAPDH", "PGK1", "PGAM1", "ENO1", "PKM", "LDHA",
-            "G6PC", "PCK1", "FBP1",
+            "G6PC1", "PCK1", "FBP1",
         ],
     },
     KeggPathway {
@@ -298,15 +289,15 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa04390",
         name: "Hippo signaling",
         genes: &[
-            "MST1", "MST2", "LATS1", "LATS2", "MOB1A", "SAV1", "YAP1", "TEAD1", "TEAD2", "TEAD3",
-            "TEAD4", "NF2", "CTGF", "CYR61",
+            "STK4", "STK3", "LATS1", "LATS2", "MOB1A", "SAV1", "YAP1", "TEAD1", "TEAD2", "TEAD3",
+            "TEAD4", "NF2", "CCN2", "CCN1",
         ],
     },
     KeggPathway {
         id: "hsa04064",
         name: "NF-kB signaling",
         genes: &[
-            "NFKB1", "NFKB2", "RELA", "RELB", "REL", "IKBKA", "IKBKB", "IKBKG", "TNFRSF1A", "IL1B",
+            "NFKB1", "NFKB2", "RELA", "RELB", "REL", "CHUK", "IKBKB", "IKBKG", "TNFRSF1A", "IL1B",
             "TNF", "LTA", "TRAF2", "TRAF3", "TRAF5", "TRAF6",
         ],
     },
@@ -314,16 +305,16 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa04217",
         name: "Necroptosis",
         genes: &[
-            "RIPK1", "RIPK3", "MLKL", "CASP8", "FADD", "TNFRSF1A", "TNF", "TLR3", "TLR4", "DAI",
-            "TRIF", "PGAM5",
+            "RIPK1", "RIPK3", "MLKL", "CASP8", "FADD", "TNFRSF1A", "TNF", "TLR3", "TLR4", "ZBP1",
+            "TICAM1", "PGAM5",
         ],
     },
     KeggPathway {
         id: "hsa04141",
         name: "Protein processing in endoplasmic reticulum",
         genes: &[
-            "HSP90B1", "DNAJB11", "CALR", "CANX", "PDIA3", "ERP29", "ATF6", "IRE1", "PERK", "XBP1",
-            "DDIT3", "BIP", "GRP78",
+            "HSP90B1", "DNAJB11", "CALR", "CANX", "PDIA3", "ERP29", "ATF6", "ERN1", "EIF2AK3",
+            "XBP1", "DDIT3", "HSPA5",
         ],
     },
     KeggPathway {
@@ -331,15 +322,15 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "DNA replication",
         genes: &[
             "POLA1", "POLA2", "POLB", "POLD1", "POLE", "RFC1", "RFC2", "RFC3", "RFC4", "RFC5",
-            "PCNA", "MCMC2", "CDC6", "CDT1", "ORC1",
+            "PCNA", "MCM2", "CDC6", "CDT1", "ORC1",
         ],
     },
     KeggPathway {
         id: "hsa03430",
         name: "Mismatch repair",
         genes: &[
-            "MLH1", "MLH3", "MSH2", "MSH3", "MSH6", "PMS1", "PMS2", "PCNA", "RFC1", "POLD1",
-            "EXO1", "RFC2",
+            "MLH1", "MLH3", "MSH2", "MSH3", "MSH6", "PMS1", "PMS2", "PCNA", "RFC1", "POLD1", "EXO1",
+            "RFC2",
         ],
     },
     KeggPathway {
@@ -354,8 +345,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa03450",
         name: "Non-homologous end-joining",
         genes: &[
-            "XRCC6", "XRCC5", "PRKDC", "LIG4", "XRCC4", "DCLRE1C", "NHEJ1", "MRE11", "RAD50",
-            "NBN", "TP53BP1",
+            "XRCC6", "XRCC5", "PRKDC", "LIG4", "XRCC4", "DCLRE1C", "NHEJ1", "MRE11", "RAD50", "NBN",
+            "TP53BP1",
         ],
     },
     KeggPathway {
@@ -363,14 +354,14 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "Endocytosis",
         genes: &[
             "EGFR", "ERBB2", "HGF", "MET", "EPS15", "EEA1", "RAB5A", "RAB5B", "RAB7A", "RAB11A",
-            "VPS34", "CLTC", "AP2A1", "LDLR",
+            "PIK3C3", "CLTC", "AP2A1", "LDLR",
         ],
     },
     KeggPathway {
         id: "hsa04145",
         name: "Phagosome",
         genes: &[
-            "ITGAM", "ITGB2", "CR3", "FCGR1A", "FCGR2A", "FCGR3A", "SYK", "PI3K", "RAC1", "CDC42",
+            "ITGAM", "ITGB2", "FCGR1A", "FCGR2A", "FCGR3A", "SYK", "PIK3R1", "RAC1", "CDC42",
             "LAMP1", "LAMP2", "CTSD", "CTSL",
         ],
     },
@@ -378,8 +369,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa04721",
         name: "Synaptic vesicle cycle",
         genes: &[
-            "SYP", "SYN1", "SYN2", "SNAP25", "VAMP1", "VAMP2", "STX1A", "NSF", "ATP6V0A1",
-            "SLC6A1", "SLC32A1", "RAB3A", "CPLX1",
+            "SYP", "SYN1", "SYN2", "SNAP25", "VAMP1", "VAMP2", "STX1A", "NSF", "ATP6V0A1", "SLC6A1",
+            "SLC32A1", "RAB3A", "CPLX1",
         ],
     },
     KeggPathway {
@@ -402,8 +393,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "hsa05226",
         name: "Gastric cancer",
         genes: &[
-            "TP53", "CDH1", "ARID1A", "PIK3CA", "ERBB2", "ERBB3", "KRAS", "FGFR2", "CCND1",
-            "CCNE1", "MYC", "MLH1", "MSH2",
+            "TP53", "CDH1", "ARID1A", "PIK3CA", "ERBB2", "ERBB3", "KRAS", "FGFR2", "CCND1", "CCNE1",
+            "MYC", "MLH1", "MSH2",
         ],
     },
     KeggPathway {
@@ -451,8 +442,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "epi_polycomb",
         name: "Polycomb repressive complex",
         genes: &[
-            "EZH2", "EED", "SUZ12", "BMI1", "RING1", "RNF2", "RYBP", "CBX2", "CBX4", "CBX6",
-            "CBX7", "CBX8", "JARID2", "PHF1", "PHF19",
+            "EZH2", "EED", "SUZ12", "BMI1", "RING1", "RNF2", "RYBP", "CBX2", "CBX4", "CBX6", "CBX7",
+            "CBX8", "JARID2", "PHF1", "PHF19",
         ],
     },
     // ── Immune checkpoints ───────────────────────────────────────────────────
@@ -460,8 +451,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "imm_checkpoint",
         name: "Immune checkpoint signaling",
         genes: &[
-            "CD274", "PDCD1", "PDCD1LG2", "CTLA4", "CD80", "CD86", "LAG3", "TIM3", "HAVCR2",
-            "TIGIT", "BTLA", "VSIR", "IDO1", "CD47", "SIRPA",
+            "CD274", "PDCD1", "PDCD1LG2", "CTLA4", "CD80", "CD86", "LAG3", "HAVCR2", "TIGIT",
+            "BTLA", "VSIR", "IDO1", "CD47", "SIRPA",
         ],
     },
     KeggPathway {
@@ -476,7 +467,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "imm_innate",
         name: "Innate immune sensing",
         genes: &[
-            "STING1", "CGAS", "IRF3", "IRF7", "TBK1", "MAVS", "DDX58", "IFIH1", "NLRP3", "PYCARD",
+            "STING1", "CGAS", "IRF3", "IRF7", "TBK1", "MAVS", "RIGI", "IFIH1", "NLRP3", "PYCARD",
             "CASP1", "IL1B", "IL18", "HMGB1",
         ],
     },
@@ -484,8 +475,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "imm_nk_cell",
         name: "NK cell cytotoxicity",
         genes: &[
-            "NCR1", "NCR2", "NCR3", "KLRK1", "KIR2DL1", "KIR3DL1", "FCGR3A", "PRF1", "GZMA",
-            "GZMB", "GZMK", "IFNG", "TNF", "FASL",
+            "NCR1", "NCR2", "NCR3", "KLRK1", "KIR2DL1", "KIR3DL1", "FCGR3A", "PRF1", "GZMA", "GZMB",
+            "GZMK", "IFNG", "TNF", "FASLG",
         ],
     },
     // ── DNA damage response ──────────────────────────────────────────────────
@@ -494,7 +485,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "ATR-mediated DNA damage response",
         genes: &[
             "ATR", "ATRIP", "TOPBP1", "CLSPN", "CHEK1", "RAD9A", "RAD1", "HUS1", "RPA1", "RPA2",
-            "RPA3", "RAD17", "RHINO",
+            "RPA3", "RAD17", "RHNO1",
         ],
     },
     KeggPathway {
@@ -517,7 +508,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "ddr_fanconi",
         name: "Fanconi anemia / BRCA pathway",
         genes: &[
-            "FANCA", "FANCC", "FANCD2", "FANCE", "FANCF", "FANCG", "FANCI", "FANCJ", "FANCL",
+            "FANCA", "FANCC", "FANCD2", "FANCE", "FANCF", "FANCG", "FANCI", "BRIP1", "FANCL",
             "FANCM", "BRCA1", "BRCA2", "PALB2", "RAD51", "USP1",
         ],
     },
@@ -526,8 +517,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "met_warburg",
         name: "Warburg effect / aerobic glycolysis",
         genes: &[
-            "HK1", "HK2", "PFKFB3", "PFKFB4", "PKM", "LDHA", "LDHB", "PDK1", "PDK2", "HIF1A",
-            "MYC", "SLC2A1", "SLC2A3", "MCT4",
+            "HK1", "HK2", "PFKFB3", "PFKFB4", "PKM", "LDHA", "LDHB", "PDK1", "PDK2", "HIF1A", "MYC",
+            "SLC2A1", "SLC2A3", "SLC16A3",
         ],
     },
     KeggPathway {
@@ -550,8 +541,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "met_one_carbon",
         name: "One-carbon / folate metabolism",
         genes: &[
-            "MTHFR", "MTR", "MTRR", "DHFR", "TYMS", "SHMT1", "SHMT2", "MTHFD1", "MTHFD2",
-            "ALDH1L1", "ALDH1L2", "MAT1A", "MAT2A", "DNMT1",
+            "MTHFR", "MTR", "MTRR", "DHFR", "TYMS", "SHMT1", "SHMT2", "MTHFD1", "MTHFD2", "ALDH1L1",
+            "ALDH1L2", "MAT1A", "MAT2A", "DNMT1",
         ],
     },
     // ── RNA biology / splicing ───────────────────────────────────────────────
@@ -576,8 +567,8 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "stem_wnt_stem",
         name: "Wnt-driven stem cell self-renewal",
         genes: &[
-            "CTNNB1", "LGR5", "AXIN2", "CD44", "PROM1", "ALDH1A1", "SOX2", "OCT4", "NANOG", "KLF4",
-            "MYC", "SOX9", "ASCL2", "EphB2",
+            "CTNNB1", "LGR5", "AXIN2", "CD44", "PROM1", "ALDH1A1", "SOX2", "POU5F1", "NANOG",
+            "KLF4", "MYC", "SOX9", "ASCL2", "EPHB2",
         ],
     },
     KeggPathway {
@@ -601,7 +592,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "sig_hippo_cancer",
         name: "Hippo pathway in cancer",
         genes: &[
-            "YAP1", "WWTR1", "TEAD1", "TEAD2", "TEAD3", "TEAD4", "LATS1", "LATS2", "MST1", "MST2",
+            "YAP1", "WWTR1", "TEAD1", "TEAD2", "TEAD3", "TEAD4", "LATS1", "LATS2", "STK4", "STK3",
             "NF2", "FAT1", "FAT4", "RASSF1", "RASSF2",
         ],
     },
@@ -609,7 +600,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         id: "sig_erbb_resistance",
         name: "EGFR/ErbB resistance mechanisms",
         genes: &[
-            "EGFR", "KRAS", "BRAF", "MEK1", "PIK3CA", "PTEN", "AKT1", "MET", "ERBB2", "ERBB3",
+            "EGFR", "KRAS", "BRAF", "MAP2K1", "PIK3CA", "PTEN", "AKT1", "MET", "ERBB2", "ERBB3",
             "HGF", "IGF1R", "AXL", "FGFR1",
         ],
     },
@@ -618,7 +609,7 @@ pub static KEGG_PATHWAYS: &[KeggPathway] = &[
         name: "Telomere maintenance / TERT",
         genes: &[
             "TERT", "TERC", "DKC1", "NOP10", "NHP2", "GAR1", "TINF2", "ACD", "TERF1", "TERF2",
-            "POT1", "TPP1", "RAP1", "RTEL1",
+            "POT1", "TERF2IP", "RTEL1",
         ],
     },
 ];
@@ -630,9 +621,11 @@ pub struct EnrichmentResult {
     pub pathway_name: String,
     /// Number of query genes found in this pathway.
     pub overlap: usize,
+    /// Pathway genes in the universe.
     pub pathway_size: usize,
+    /// Query genes in the universe.
     pub query_size: usize,
-    /// Jaccard-like enrichment score: overlap / sqrt(pathway_size × query_size).
+    /// Cosine similarity of the two sets: overlap / sqrt(pathway_size × query_size).
     pub score: f64,
     /// One-sided hypergeometric p-value (Fisher's exact test upper tail).
     pub p_value: f64,
@@ -640,92 +633,188 @@ pub struct EnrichmentResult {
     pub padj: f64,
 }
 
-// ── Static inverted gene → pathway index (built once from KEGG_PATHWAYS) ─────
-// gene (uppercase) → list of KEGG_PATHWAYS indices.
-// Eliminates O(P × G) AHashSet rebuilds per enrichment call; lookup is O(1).
-
-type GeneIndex = AHashMap<&'static str, Vec<u8>>; // u8 sufficient for ≤255 pathways
-
-fn kegg_gene_index() -> &'static (GeneIndex, usize) {
-    static IDX: OnceLock<(GeneIndex, usize)> = OnceLock::new();
-    IDX.get_or_init(|| {
-        let mut map: GeneIndex = AHashMap::new();
-        let mut bg: AHashSet<&str> = AHashSet::new();
-        for (i, pw) in KEGG_PATHWAYS.iter().enumerate() {
-            for &gene in pw.genes {
-                map.entry(gene).or_default().push(i as u8);
-                bg.insert(gene);
-            }
-        }
-        (map, bg.len())
-    })
+/// Current HGNC symbol for genes of the built-in table that were renamed.
+///
+/// Matrices annotated with older GENCODE/RefSeq releases still use the former
+/// names, which would otherwise silently miss their pathways.
+pub fn canonical_symbol(symbol: &str) -> String {
+    let upper = symbol.to_uppercase();
+    let current = match upper.as_str() {
+        "ATP5A1" => "ATP5F1A",
+        "BIP" | "GRP78" => "HSPA5",
+        "C10ORF54" => "VSIR",
+        "CTGF" => "CCN2",
+        "CYR61" => "CCN1",
+        "DDX58" => "RIGI",
+        "FASL" => "FASLG",
+        "FIGF" => "VEGFD",
+        "G6PC" => "G6PC1",
+        "IKBKA" => "CHUK",
+        "IL8" => "CXCL8",
+        "MB21D1" => "CGAS",
+        "MRE11A" => "MRE11",
+        "TIM3" => "HAVCR2",
+        "TMEM173" => "STING1",
+        "WHSC1" => "NSD2",
+        "WHSC1L1" => "NSD3",
+        _ => return upper,
+    };
+    current.to_string()
 }
 
-/// Fisher's exact test (one-sided hypergeometric) with Benjamini-Hochberg FDR
-/// correction. Background gene universe = union of all genes in KEGG_PATHWAYS.
-/// Only pathways with `overlap >= min_overlap` are returned.
-/// Results are sorted by `padj` ascending.
-pub fn enrichment_analysis(query_genes: &[String], min_overlap: usize) -> Vec<EnrichmentResult> {
-    let query_set: AHashSet<String> = query_genes.iter().map(|g| g.to_uppercase()).collect();
+/// Over-representation analysis against the built-in gene sets.
+///
+/// See [`over_representation`]; former HGNC symbols are recognised.
+/// `background` lists the genes that could have been found, e.g. all genes of
+/// the expression matrix; `None` means every annotated gene.
+pub fn enrichment_analysis(
+    query_genes: &[String],
+    min_overlap: usize,
+    background: Option<&[String]>,
+) -> Vec<EnrichmentResult> {
+    let canon = |g: &[String]| -> Vec<String> { g.iter().map(|g| canonical_symbol(g)).collect() };
+    let query = canon(query_genes);
+    let background = background.map(canon);
+    over_representation(
+        &query,
+        KEGG_PATHWAYS.iter().map(|p| (p.id, p.name, p.genes.iter().copied())),
+        min_overlap,
+        background.as_deref(),
+    )
+}
 
-    if query_set.is_empty() {
-        return Vec::new();
+/// One-sided Fisher's exact test (hypergeometric upper tail) with
+/// Benjamini-Hochberg correction. Gene names match case-insensitively.
+///
+/// The universe is every gene of at least one set, restricted to `background`
+/// if given. Query genes outside the universe cannot be drawn and do not count.
+/// The correction covers all sets with a gene in the universe, also those
+/// dropped afterwards for having fewer than `min_overlap` hits.
+///
+/// Results are sorted by adjusted p-value.
+pub fn over_representation<'a, G>(
+    query_genes: &[String],
+    sets: impl Iterator<Item = (&'a str, &'a str, G)>,
+    min_overlap: usize,
+    background: Option<&[String]>,
+) -> Vec<EnrichmentResult>
+where
+    G: Iterator<Item = &'a str>,
+{
+    let measured: Option<AHashSet<String>> =
+        background.map(|b| b.iter().map(|g| g.to_uppercase()).collect());
+
+    // gene → sets containing it; one lookup per query gene afterwards.
+    let mut index: AHashMap<String, Vec<u32>> = AHashMap::new();
+    let mut names: Vec<(&str, &str, usize)> = Vec::new();
+    for (id, name, genes) in sets {
+        let set = names.len() as u32;
+        let mut size = 0;
+        for gene in genes {
+            let gene = gene.to_uppercase();
+            if measured.as_ref().is_some_and(|m| !m.contains(&gene)) {
+                continue;
+            }
+            let members = index.entry(gene).or_default();
+            if members.last() != Some(&set) {
+                members.push(set);
+                size += 1;
+            }
+        }
+        names.push((id, name, size));
     }
 
-    let (gene_idx, bg_size) = kegg_gene_index();
-    let query_size = query_set.len();
-
-    // Count overlaps via inverted index: O(Q) instead of O(P × G)
-    let mut overlap_counts = vec![0usize; KEGG_PATHWAYS.len()];
-    for gene in &query_set {
-        if let Some(idxs) = gene_idx.get(gene.as_str()) {
-            for &i in idxs {
-                overlap_counts[i as usize] += 1;
-            }
+    let query: AHashSet<String> =
+        query_genes.iter().map(|g| g.to_uppercase()).filter(|g| index.contains_key(g)).collect();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut overlaps = vec![0usize; names.len()];
+    for gene in &query {
+        for &set in &index[gene] {
+            overlaps[set as usize] += 1;
         }
     }
 
-    let mut results: Vec<EnrichmentResult> = KEGG_PATHWAYS
+    let mut results: Vec<EnrichmentResult> = names
         .iter()
-        .enumerate()
-        .filter_map(|(i, pathway)| {
-            let overlap = overlap_counts[i];
-            if overlap < min_overlap {
-                return None;
-            }
-            let score =
-                overlap as f64 / ((pathway.genes.len() as f64) * (query_size as f64)).sqrt();
-            let p_value = hypergeometric_pvalue(overlap, query_size, pathway.genes.len(), *bg_size);
-            Some(EnrichmentResult {
-                pathway_id: pathway.id.to_string(),
-                pathway_name: pathway.name.to_string(),
-                overlap,
-                pathway_size: pathway.genes.len(),
-                query_size,
-                score,
-                p_value,
-                padj: f64::NAN,
-            })
+        .zip(overlaps)
+        .filter(|((_, _, size), _)| *size > 0)
+        .map(|(&(id, name, size), overlap)| EnrichmentResult {
+            pathway_id: id.to_string(),
+            pathway_name: name.to_string(),
+            overlap,
+            pathway_size: size,
+            query_size: query.len(),
+            score: overlap as f64 / (size as f64 * query.len() as f64).sqrt(),
+            p_value: hypergeometric_pvalue(overlap, query.len(), size, index.len()),
+            padj: f64::NAN,
         })
         .collect();
 
-    if results.is_empty() {
-        return Vec::new();
-    }
-
-    // Apply Benjamini-Hochberg FDR correction across all results
     let pvals: Vec<f64> = results.iter().map(|r| r.p_value).collect();
-    let padj_vals = benjamini_hochberg(&pvals);
-    for (r, padj) in results.iter_mut().zip(padj_vals) {
+    for (r, padj) in results.iter_mut().zip(benjamini_hochberg(&pvals)) {
         r.padj = padj;
     }
-
-    // Sort by padj ascending (most significant first)
-    results.sort_unstable_by(|a, b| {
+    results.retain(|r| r.overlap >= min_overlap.max(1));
+    results.sort_by(|a, b| {
         a.padj
-            .partial_cmp(&b.padj)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&b.padj)
+            .then_with(|| a.p_value.total_cmp(&b.p_value))
+            .then_with(|| a.pathway_id.cmp(&b.pathway_id))
     });
-
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn built_in_table_uses_unique_canonical_symbols() {
+        let mut ids = AHashSet::new();
+        for p in KEGG_PATHWAYS {
+            assert!(ids.insert(p.id), "duplicate id {}", p.id);
+            let unique: AHashSet<&str> = p.genes.iter().copied().collect();
+            assert_eq!(unique.len(), p.genes.len(), "{} repeats a gene", p.id);
+            for g in p.genes {
+                assert_eq!(canonical_symbol(g), *g, "{}: former symbol", p.id);
+            }
+        }
+    }
+
+    #[test]
+    fn p_value_matches_the_exact_hypergeometric() {
+        // Universe of 6 genes; set A = {a,b,c}. Query {a,b}: P = C(3,2)/C(6,2) = 0.2.
+        let sets = [("A", vec!["a", "b", "c"]), ("B", vec!["d", "e", "f"])];
+        let run = |q: &[&str], bg: Option<&[String]>| {
+            let it = sets.iter().map(|(n, g)| (*n, *n, g.iter().copied()));
+            over_representation(&names(q), it, 1, bg)
+        };
+        let r = run(&["A", "B"], None);
+        assert_eq!((r.len(), r[0].overlap, r[0].query_size), (1, 2, 2));
+        assert!((r[0].p_value - 0.2).abs() < 1e-9);
+        // Both sets were tested, so the correction uses m = 2.
+        assert!((r[0].padj - 0.4).abs() < 1e-9);
+
+        // Genes in no set must not change the result: they were not in the urn.
+        let noisy = run(&["A", "B", "X1", "X2", "X3", "X4", "X5", "X6", "X7"], None);
+        assert_eq!(noisy[0].p_value, r[0].p_value);
+
+        // Only c, d were measured besides the query: universe a,b,c,d.
+        let bg = names(&["a", "b", "c", "d"]);
+        let r = run(&["A", "B"], Some(&bg));
+        assert!((r[0].p_value - 0.5).abs() < 1e-9, "{}", r[0].p_value);
+    }
+
+    #[test]
+    fn former_symbols_find_their_pathway() {
+        let r = enrichment_analysis(&names(&["Ctgf", "CYR61", "YAP1", "TEAD1"]), 4, None);
+        assert!(r.iter().any(|r| r.pathway_id == "hsa04390"), "{r:?}");
+        assert!(enrichment_analysis(&names(&["NOT_A_GENE"]), 1, None).is_empty());
+    }
 }

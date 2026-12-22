@@ -39,15 +39,7 @@ impl CsrMatrix {
 
     /// Total UMI counts for cell `j` (sums over all features). O(nnz).
     pub fn col_sum(&self, j: usize) -> u32 {
-        let mut sum = 0u32;
-        for row in 0..self.n_rows {
-            for (col, val) in self.row(row) {
-                if col as usize == j {
-                    sum += val;
-                }
-            }
-        }
-        sum
+        self.indices.iter().zip(&self.data).filter(|(&c, _)| c as usize == j).map(|(_, &v)| v).sum()
     }
 
     /// Number of non-zero features per cell (length `n_cols`). O(nnz).
@@ -88,7 +80,8 @@ fn read_lines_trimmed(reader: Box<dyn BufRead>) -> Result<Vec<String>> {
 
 /// Parse a 10x MEX directory, supporting `.gz` compressed files.
 ///
-/// Expects `matrix.mtx[.gz]`, `barcodes.tsv[.gz]`, and `features.tsv[.gz]`.
+/// Expects `matrix.mtx[.gz]`, `barcodes.tsv[.gz]`, and `features.tsv[.gz]` (or
+/// `genes.tsv[.gz]` from Cell Ranger 2).
 pub fn parse_10x_mex(dir: &Path) -> Result<CsrMatrix> {
     let barcodes = {
         let rdr = open_reader(dir, "barcodes.tsv")?;
@@ -96,7 +89,10 @@ pub fn parse_10x_mex(dir: &Path) -> Result<CsrMatrix> {
     };
 
     let features: Vec<String> = {
-        let rdr = open_reader(dir, "features.tsv")?;
+        // Cell Ranger 2 called the file genes.tsv.
+        let old = !["features.tsv", "features.tsv.gz"].iter().any(|f| dir.join(f).exists())
+            && ["genes.tsv", "genes.tsv.gz"].iter().any(|f| dir.join(f).exists());
+        let rdr = open_reader(dir, if old { "genes.tsv" } else { "features.tsv" })?;
         let lines = read_lines_trimmed(rdr).context("reading features.tsv")?;
         // features.tsv has tab-separated columns; take the second column (gene symbol)
         // if present, otherwise the first.
@@ -204,6 +200,10 @@ fn parse_mtx(dir: &Path) -> Result<(usize, usize, Vec<CooEntry>)> {
             .context("missing value in entry")?
             .parse()
             .context("parsing value")?;
+        anyhow::ensure!(
+            (row as usize) < n_rows && (col as usize) < n_cols,
+            "entry '{l}' is outside the {n_rows} × {n_cols} matrix"
+        );
         coo.push((row, col, val));
     }
 

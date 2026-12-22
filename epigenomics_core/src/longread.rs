@@ -13,8 +13,8 @@
 //!   methylation status rather than being inferred as unmethylated.
 //!
 //! - **ML** (`ML:B:C,…`) — Probability array. Each `uint8` entry corresponds
-//!   to one modification entry in MM, in the same order. Divide by 255 to
-//!   obtain a probability in \[0.0, 1.0\].
+//!   to one modification entry in MM, in the same order. A value q stands for
+//!   the probability interval \[q/256, (q+1)/256); its midpoint is used.
 //!
 //! # Scope and limitations
 //!
@@ -35,7 +35,7 @@
 //! epigenomics_core = { path = "…", features = ["longread"] }
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -58,7 +58,7 @@ pub struct LongReadMethCall {
     /// 0-based reference position of the modified cytosine.
     pub position: u64,
     /// Methylation probability in \[0.0, 1.0\] decoded from the ML tag
-    /// (`raw_byte / 255.0`).
+    /// (midpoint of its interval).
     pub methylation_prob: f64,
     /// `true` when `methylation_prob >= min_prob` supplied to
     /// [`parse_longread_methylation`].
@@ -71,24 +71,18 @@ pub struct LongReadMethCall {
 
 /// Parse MM/ML methylation tags from a BAM file.
 ///
-/// Iterates all records in the file sequentially and, for each record:
-/// 1. Skips unmapped records and records with MAPQ below `min_mapq`.
-/// 2. Extracts the `MM:Z` auxiliary tag and locates the `C+m` (5mC) clause.
-/// 3. Parses comma-separated skip counts to find query positions of modified
-///    cytosines.
-/// 4. Uses the CIGAR string to project each query position to a reference
-///    coordinate.
-/// 5. Reads the corresponding probability byte from the `ML:B:C` array and
-///    divides by 255 to yield a probability in \[0.0, 1.0\].
+/// Unmapped reads and reads with MAPQ below `min_mapq` are skipped. Positions
+/// from the MM tag are located in the read sequence and projected onto the
+/// reference through the CIGAR string.
 ///
 /// Records that lack MM or ML tags are silently skipped.
 ///
 /// # Arguments
 /// * `path`     – Filesystem path to the BAM file.
 /// * `min_mapq` – Minimum mapping quality; reads below this threshold are
-///                discarded.
+///   discarded.
 /// * `min_prob` – Probability threshold for calling a site methylated.
-///                Typically 0.5.
+///   Typically 0.5.
 ///
 /// # Returns
 /// A `Vec<LongReadMethCall>` sorted by `(chrom, position)` ascending.
@@ -101,7 +95,7 @@ pub fn parse_longread_methylation(
     min_mapq: u8,
     min_prob: f64,
 ) -> Result<Vec<LongReadMethCall>> {
-    let mut reader = bam::io::reader::Builder::default()
+    let mut reader = bam::io::reader::Builder
         .build_from_path(path)
         .with_context(|| format!("cannot open BAM file: {}", path.display()))?;
 
@@ -139,39 +133,37 @@ pub fn parse_longread_methylation(
             None => continue,
         };
 
-        let strand = if record.flags().is_reverse_complemented() {
-            '-'
-        } else {
-            '+'
-        };
-
-        // Retrieve MM and ML auxiliary tags.
+        let reverse = record.flags().is_reverse_complemented();
         let data = record.data();
-
-        // Data::get() accepts any K where Tag: Borrow<K> and K: Eq.
-        // [u8; 2] satisfies this via Tag: Borrow<[u8; 2]>.
-        let mm_str = match data.get(b"MM") {
-            Some(BufValue::String(s)) => String::from_utf8_lossy(s).into_owned(),
-            _ => continue, // No MM tag — skip this record.
+        // `Mm`/`Ml` are the pre-standard spellings still found in older files.
+        let tag = |a: &[u8; 2], b: &[u8; 2]| data.get(a).or_else(|| data.get(b));
+        let (Some(BufValue::String(mm)), Some(BufValue::Array(BufArray::UInt8(ml)))) =
+            (tag(b"MM", b"Mm"), tag(b"ML", b"Ml"))
+        else {
+            continue; // no base modifications on this record
+        };
+        let clause = match parse_mm(&String::from_utf8_lossy(mm)) {
+            Ok(Some(c)) => c,
+            Ok(None) => continue,
+            Err(e) => {
+                log::warn!("skipping read at {chrom}:{ref_start}: {e:#}");
+                continue;
+            }
         };
 
-        let ml_raw: Vec<u8> = match data.get(b"ML") {
-            Some(BufValue::Array(BufArray::UInt8(bytes))) => bytes.clone(),
-            _ => continue, // No ML tag — skip this record.
-        };
-
-        // Parse query-level 5mC positions and map to reference coordinates.
-        let cigar = record.cigar();
-        let record_calls =
-            extract_5mc_calls(&chrom, ref_start, strand, &mm_str, &ml_raw, cigar, min_prob)
-                .with_context(|| {
-                    format!(
-                        "failed to extract 5mC calls for record at {}:{}",
-                        chrom, ref_start
-                    )
-                })?;
-
-        calls.extend(record_calls);
+        let q_to_ref = query_to_ref_map(ref_start, record.cigar())?;
+        for (i, p) in call_positions(record.sequence().as_ref(), reverse, &clause, ml) {
+            // Insertions and soft clips have no reference coordinate.
+            if let Some(&position) = q_to_ref.get(&(i as u64)) {
+                calls.push(LongReadMethCall {
+                    chrom: chrom.clone(),
+                    position,
+                    methylation_prob: p,
+                    is_methylated: p >= min_prob,
+                    strand: if reverse { '-' } else { '+' },
+                });
+            }
+        }
     }
 
     // Sort by (chrom, position) for deterministic, merge-friendly output.
@@ -184,158 +176,104 @@ pub fn parse_longread_methylation(
     Ok(calls)
 }
 
-/// Convert a slice of [`LongReadMethCall`] records to [`MethylationRecord`]
-/// format for use with [`crate::accum::EpigenomicsAccum`].
-///
-/// Methylation probability is scaled to the \[0.0, 100.0\] percentage range
-/// used by the ENCODE BED format: `prob × 100.0`. All sites (methylated or
-/// not) are included so that the accumulator can compute per-site statistics.
+/// Aggregate per-read calls into one [`MethylationRecord`] per position: the
+/// percentage of reads called methylated. `calls` must be sorted by
+/// `(chrom, position)`, as returned by [`parse_longread_methylation`].
 pub fn longread_to_methylation_records(calls: &[LongReadMethCall]) -> Vec<MethylationRecord> {
     calls
-        .iter()
-        .map(|c| MethylationRecord {
-            chrom: c.chrom.clone(),
-            start: c.position,
-            end: c.position + 1,
-            methylation: c.methylation_prob * 100.0,
+        .chunk_by(|a, b| a.position == b.position && a.chrom == b.chrom)
+        .map(|site| MethylationRecord {
+            chrom: site[0].chrom.clone(),
+            start: site[0].position,
+            end: site[0].position + 1,
+            methylation: 100.0 * site.iter().filter(|c| c.is_methylated).count() as f64
+                / site.len() as f64,
+            gene: None,
         })
         .collect()
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
-/// Parse the MM tag string, locate the first `C+m` clause, extract
-/// query-relative modification positions, then map each to a reference
-/// coordinate via the CIGAR string.
+/// The 5mC part of an MM tag.
+struct CytosineClause {
+    skips: Vec<usize>,
+    /// Probability of the i-th modification is `ml[ml_offset + i * ml_stride]`.
+    ml_offset: usize,
+    ml_stride: usize,
+    /// Unlisted cytosines are unmodified (`.` or no flag) rather than unknown (`?`).
+    unlisted_is_canonical: bool,
+}
+
+/// Locate 5mC (`m`, ChEBI 27551) on the sequenced strand in an MM tag.
 ///
-/// Returns `Vec<LongReadMethCall>` — one per modified cytosine found.
-fn extract_5mc_calls(
-    chrom: &str,
-    ref_start: u64,
-    strand: char,
-    mm_str: &str,
-    ml_raw: &[u8],
-    cigar: &noodles_sam::alignment::record_buf::Cigar,
-    min_prob: f64,
-) -> Result<Vec<LongReadMethCall>> {
-    // The MM tag may contain multiple semicolon-separated modification clauses.
-    // Find the first `C+m` clause (5mC, forward strand).
-    let cm_clause = mm_str.split(';').find(|clause| {
-        let c = clause.trim_start();
-        c.starts_with("C+m") || c.starts_with("c+m")
-    });
+/// Clause grammar (SAM tags §1.7): `[ACGTUN][+-](codes|ChEBI)[.?]?(,skip)*`.
+/// In a multi-code clause such as `C+mh` the ML values are interleaved.
+fn parse_mm(mm: &str) -> Result<Option<CytosineClause>> {
+    let mut ml_offset = 0;
+    for clause in mm.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        let (head, list) = clause.split_once(',').unwrap_or((clause, ""));
+        let skips = list
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim().parse().with_context(|| format!("invalid skip count in MM tag: {s:?}")))
+            .collect::<Result<Vec<usize>>>()?;
 
-    let Some(clause) = cm_clause else {
-        return Ok(Vec::new()); // No 5mC modification in this record.
-    };
-
-    // Strip the type prefix (`C+m` or `C+m?`) and parse the skip counts that
-    // follow the comma separator.
-    //
-    // Format: `C+m?,<skip0>,<skip1>,...`
-    // The skip count at position i is the number of same-base (C) positions in
-    // the read that are skipped *before* the i-th modified base.
-    let after_prefix = strip_cm_prefix(clause)?;
-
-    if after_prefix.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let skip_counts: Vec<u64> = after_prefix
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.trim()
-                .parse::<u64>()
-                .with_context(|| format!("invalid skip count in MM tag: {s:?}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    if skip_counts.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Determine the index into ml_raw for the first C+m entry, accounting for
-    // any modification clauses that appear before C+m in the MM string.
-    let ml_offset = ml_offset_for_cm(mm_str)?;
-
-    // Build a query-position → reference-position lookup table from the CIGAR.
-    let q_to_ref = query_to_ref_map(ref_start, cigar)?;
-    let query_len = cigar_query_len(cigar)?;
-
-    // Walk through skip counts to recover each modified cytosine's query
-    // position.  Skip counts are cumulative between consecutive modified Cs:
-    // after landing on modified C[i], advance by skip[i+1]+1 to reach C[i+1].
-    let mut calls: Vec<LongReadMethCall> = Vec::with_capacity(skip_counts.len());
-    let mut query_pos: u64 = 0;
-
-    for (i, &skip) in skip_counts.iter().enumerate() {
-        query_pos += skip + 1;
-
-        if query_pos as usize > query_len {
-            break; // Ran off the end of the read — malformed record, stop.
-        }
-
-        // Map 0-based query position to reference coordinate.
-        let Some(&ref_pos) = q_to_ref.get(&(query_pos - 1)) else {
-            // Position falls inside an insertion or soft-clip — no ref coord.
-            continue;
+        let codes = head.get(2..).unwrap_or("").trim_end_matches(['.', '?']);
+        let is_chebi = codes.starts_with(|c: char| c.is_ascii_digit());
+        let n_codes = if is_chebi { 1 } else { codes.len().max(1) };
+        let index = if is_chebi {
+            (codes == "27551").then_some(0)
+        } else {
+            codes.find('m')
         };
-
-        // Fetch the corresponding ML probability byte.
-        let ml_idx = ml_offset + i;
-        let prob_byte = ml_raw.get(ml_idx).copied().unwrap_or(0);
-        let methylation_prob = prob_byte as f64 / 255.0;
-
-        calls.push(LongReadMethCall {
-            chrom: chrom.to_string(),
-            position: ref_pos,
-            methylation_prob,
-            is_methylated: methylation_prob >= min_prob,
-            strand,
-        });
+        if let (true, Some(k)) = (head.starts_with("C+"), index) {
+            return Ok(Some(CytosineClause {
+                skips,
+                ml_offset: ml_offset + k,
+                ml_stride: n_codes,
+                unlisted_is_canonical: !head.ends_with('?'),
+            }));
+        }
+        ml_offset += skips.len() * n_codes;
     }
-
-    Ok(calls)
+    Ok(None)
 }
 
-/// Strip the `C+m` (or `C+m?`) prefix from an MM tag clause and return the
-/// portion after the first comma (the skip count list).
+/// 5mC probabilities by index into SEQ.
 ///
-/// Returns an empty string when the clause has no skip counts (zero modified
-/// bases). Returns an error when the prefix is unrecognised.
-fn strip_cm_prefix(clause: &str) -> Result<&str> {
-    // Possible prefixes, longest-first to avoid prefix ambiguity.
-    for prefix in &["C+m?,", "c+m?,", "C+m,", "c+m,"] {
-        if let Some(rest) = clause.strip_prefix(prefix) {
-            return Ok(rest);
-        }
-    }
-    // Clause with no skip counts at all (e.g. exactly "C+m" or "C+m?").
-    if matches!(clause, "C+m" | "C+m?" | "c+m" | "c+m?") {
-        return Ok("");
-    }
-    bail!("unexpected C+m clause format: {:?}", clause);
-}
+/// Skip counts enumerate the cytosines of the read *as sequenced*. SEQ of a
+/// reverse-strand alignment is reverse-complemented, so there the cytosines are
+/// the Gs of SEQ, counted from its end.
+fn call_positions(seq: &[u8], reverse: bool, clause: &CytosineClause, ml: &[u8]) -> Vec<(usize, f64)> {
+    let n = seq.len();
+    // i-th base of the original read, and its index into SEQ.
+    let at = |i: usize| if reverse { n - 1 - i } else { i };
+    let (c, g) = if reverse { (b'G', b'C') } else { (b'C', b'G') };
+    let is = |i: usize, base: u8| i < n && seq[at(i)].eq_ignore_ascii_case(&base);
 
-/// Count how many ML entries are consumed by modification clauses that appear
-/// *before* the first `C+m` clause in the MM tag string.
-///
-/// Each non-C+m clause contributes as many ML entries as it has skip-count
-/// values (i.e., the count of commas after the type prefix).
-fn ml_offset_for_cm(mm_str: &str) -> Result<usize> {
-    let mut offset = 0_usize;
-    for clause in mm_str.split(';') {
-        let c = clause.trim_start();
-        if c.starts_with("C+m") || c.starts_with("c+m") {
-            break;
+    let mut listed = clause.skips.iter().enumerate();
+    let mut next = listed.next().map(|(i, &skip)| (i, skip));
+    let mut out = Vec::with_capacity(clause.skips.len());
+    for i in (0..n).filter(|&i| is(i, c)) {
+        match next {
+            Some((k, 0)) => {
+                if let Some(&p) = ml.get(clause.ml_offset + k * clause.ml_stride) {
+                    // A byte q stands for the interval [q/256, (q+1)/256).
+                    out.push((at(i), (f64::from(p) + 0.5) / 256.0));
+                }
+                next = listed.next().map(|(i, &skip)| (i, skip));
+                continue;
+            }
+            Some((k, left)) => next = Some((k, left - 1)),
+            None => {}
         }
-        // Count the skip-count values: everything after the first comma.
-        if let Some(rest) = c.splitn(2, ',').nth(1) {
-            offset += rest.split(',').filter(|s| !s.is_empty()).count();
+        // Callers restrict 5mC models to CpG, so only those are informative.
+        if clause.unlisted_is_canonical && is(i + 1, g) {
+            out.push((at(i), 0.0));
         }
     }
-    Ok(offset)
+    out
 }
 
 /// Build a `HashMap<query_pos, ref_pos>` from a CIGAR string and a reference
@@ -379,84 +317,71 @@ fn query_to_ref_map(
     Ok(map)
 }
 
-/// Return the total query-consuming length from a CIGAR (M, I, S, =, X ops).
-fn cigar_query_len(cigar: &noodles_sam::alignment::record_buf::Cigar) -> Result<usize> {
-    let mut total = 0_usize;
-    for op_result in cigar.iter() {
-        let op = op_result.context("invalid CIGAR operation")?;
-        match op.kind() {
-            CigarKind::Match
-            | CigarKind::Insertion
-            | CigarKind::SoftClip
-            | CigarKind::SequenceMatch
-            | CigarKind::SequenceMismatch => {
-                total += op.len();
-            }
-            _ => {}
-        }
-    }
-    Ok(total)
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_longread_to_methylation_records_conversion() {
-        let calls = vec![
-            LongReadMethCall {
-                chrom: "chr1".to_string(),
-                position: 1000,
-                methylation_prob: 0.9,
-                is_methylated: true,
-                strand: '+',
-            },
-            LongReadMethCall {
-                chrom: "chr1".to_string(),
-                position: 2000,
-                methylation_prob: 0.1,
-                is_methylated: false,
-                strand: '-',
-            },
-        ];
-
-        let records = longread_to_methylation_records(&calls);
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].chrom, "chr1");
-        assert_eq!(records[0].start, 1000);
-        assert_eq!(records[0].end, 1001);
-        assert!((records[0].methylation - 90.0).abs() < 1e-9);
-        assert!((records[1].methylation - 10.0).abs() < 1e-9);
+    fn calls(seq: &[u8], reverse: bool, mm: &str, ml: &[u8]) -> Vec<(usize, bool)> {
+        let clause = parse_mm(mm).unwrap().expect("5mC clause");
+        call_positions(seq, reverse, &clause, ml)
+            .into_iter()
+            .map(|(i, p)| (i, p >= 0.5))
+            .collect()
     }
 
     #[test]
-    fn test_ml_offset_no_prior_clauses() {
-        // C+m is the only clause — offset should be 0.
-        let offset = ml_offset_for_cm("C+m?,3,1,0").unwrap();
-        assert_eq!(offset, 0);
+    fn skips_count_cytosines_not_bases() {
+        //          0123456789
+        let seq = b"ACATCGTTCG";
+        // Skip one C (index 1), modify the C at 4; then modify the next C at 8.
+        assert_eq!(calls(seq, false, "C+m?,1,0;", &[255, 10]), [(4, true), (8, false)]);
     }
 
     #[test]
-    fn test_ml_offset_with_prior_clause() {
-        // A prior clause with 3 skip-count values appears before C+m.
-        let offset = ml_offset_for_cm("A+a,1,2,3;C+m?,0,1").unwrap();
-        assert_eq!(offset, 3);
+    fn reverse_reads_count_from_the_end_of_seq() {
+        // Original read CGTTCGATGT; SEQ stores its reverse complement.
+        let seq = b"ACATCGAACG";
+        // First C of the original read pairs with the last G of SEQ (index 9).
+        assert_eq!(calls(seq, true, "C+m?,0,0;", &[200, 1]), [(9, true), (5, false)]);
     }
 
     #[test]
-    fn test_strip_cm_prefix_variants() {
-        assert_eq!(strip_cm_prefix("C+m?,3,1,0").unwrap(), "3,1,0");
-        assert_eq!(strip_cm_prefix("C+m,3,1").unwrap(), "3,1");
-        assert_eq!(strip_cm_prefix("c+m?,0").unwrap(), "0");
-        assert_eq!(strip_cm_prefix("C+m").unwrap(), "");
-        assert_eq!(strip_cm_prefix("C+m?").unwrap(), "");
+    fn multi_code_and_preceding_clauses_shift_the_ml_index() {
+        // Two 6mA values, then interleaved h,m pairs.
+        let ml = [1, 2, 10, 250, 240, 5];
+        assert_eq!(
+            calls(b"CGCGAA", false, "A+a.,0,0;C+hm?,0,0;", &ml),
+            [(0, true), (2, false)]
+        );
+        assert_eq!(calls(b"CG", false, "C+27551?,0;", &[255]), [(0, true)]);
     }
 
     #[test]
-    fn test_strip_cm_prefix_invalid() {
-        assert!(strip_cm_prefix("G+m?,1,2").is_err());
+    fn unlisted_cpgs_are_unmethylated_only_without_question_mark() {
+        let seq = b"CGCACG";
+        assert_eq!(calls(seq, false, "C+m,0;", &[255]), [(0, true), (4, false)]);
+        assert_eq!(calls(seq, false, "C+m.,0;", &[255]), [(0, true), (4, false)]);
+        assert_eq!(calls(seq, false, "C+m?,0;", &[255]), [(0, true)]);
+    }
+
+    #[test]
+    fn other_modifications_are_ignored() {
+        assert!(parse_mm("A+a,1;C+h?,0;G-m,2;").unwrap().is_none());
+        assert!(parse_mm("C+m,x;").is_err());
+    }
+
+    #[test]
+    fn records_aggregate_reads_per_site() {
+        let call = |position, is_methylated| LongReadMethCall {
+            chrom: "chr1".into(),
+            position,
+            methylation_prob: 0.0,
+            is_methylated,
+            strand: '+',
+        };
+        let r = longread_to_methylation_records(&[call(5, true), call(5, false), call(9, true)]);
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].start, r[0].methylation), (5, 50.0));
+        assert_eq!(r[1].methylation, 100.0);
     }
 }

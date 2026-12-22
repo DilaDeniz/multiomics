@@ -1,30 +1,25 @@
-//! Automatic sample context detection — Feature #3.
-//!
-//! Scans the first N records of each input file to infer biological context
-//! (species, assay type, mutation signatures, suggested preset) without
-//! loading the entire file into memory.
+//! Sample context from the first records of each input file: species, genome
+//! build, assay and a suggested preset.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::collections::HashSet;
 use std::path::Path;
 
+use biomics_core::normalize_chrom;
 use biomics_core::parse::{ByteLines, TabFields};
 use serde::{Deserialize, Serialize};
 
-/// Maximum non-header VCF / BED lines to scan.
-const MAX_GENOMIC_LINES: usize = 10_000;
+/// Bytes read from the start of each file.
+const HEAD_BYTES: usize = 4 << 20;
 
-/// Maximum TSV lines to scan (header + data).
-const MAX_TSV_LINES: usize = 100;
+/// Maximum VCF or BED records to scan.
+const MAX_RECORDS: usize = 10_000;
 
-// ── Public types ──────────────────────────────────────────────────────────────
-
-/// Detected biological species from file characteristics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DetectedSpecies {
     Human,
     Mouse,
-    Plant, // e.g. Arabidopsis, rice
+    /// `Chr1`-style names, as in Arabidopsis and rice.
+    Plant,
     Unknown,
 }
 
@@ -39,14 +34,12 @@ impl DetectedSpecies {
     }
 }
 
-/// Detected sequencing assay type from file characteristics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DetectedAssay {
     WholeGenomeSeq,
     WholeExomeSeq,
     WholeGenomeBisulfite,
     ReducedRepresentationBisulfite,
-    RnaSeq,
     Unknown,
 }
 
@@ -57,691 +50,290 @@ impl DetectedAssay {
             DetectedAssay::WholeExomeSeq => "WES",
             DetectedAssay::WholeGenomeBisulfite => "WGBS",
             DetectedAssay::ReducedRepresentationBisulfite => "RRBS",
-            DetectedAssay::RnaSeq => "RNA-seq",
             DetectedAssay::Unknown => "unknown",
         }
     }
 }
 
-/// Suggested preset with a confidence score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetSuggestion {
-    /// e.g. "cancer", "plant", "wgbs"
+    /// Value for `--preset`.
     pub preset: String,
-    /// 0.0–1.0
-    pub confidence: f64,
-    /// Human-readable evidence.
-    pub reasons: Vec<String>,
+    pub reason: String,
 }
 
-/// Cross-modality concordance check result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConcordanceCheck {
-    /// Whether the VCF and BED appear to be from the same species.
-    pub species_concordant: bool,
-    /// Whether Ti/Tv in VCF is compatible with expression characteristics.
-    pub titv_expression_concordant: bool,
-    /// Any warnings generated.
-    pub warnings: Vec<String>,
-}
-
-/// Full sample context inferred from file scanning.
+/// Best guess from file headers and leading records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleContext {
     pub species: DetectedSpecies,
+    /// From the length of chromosome 1 in the VCF header, e.g. "GRCh38".
+    pub genome_build: Option<String>,
     pub genomics_assay: Option<DetectedAssay>,
     pub epigenomics_assay: Option<DetectedAssay>,
-    /// Estimated somatic mutation burden (variants/Mb); None if insufficient data.
-    pub somatic_burden_per_mb: Option<f64>,
-    /// Dominant mutation signature hint (e.g. "C>T predominant (UV/aging)").
-    pub mutation_signature_hint: Option<String>,
-    /// Ti/Tv ratio from the first N variants.
-    pub titv_ratio: Option<f64>,
-    /// Suggested preset and confidence.
+    /// The VCF contains a tumor/normal pair or somatic calls.
+    pub somatic: bool,
     pub suggested_preset: Option<PresetSuggestion>,
-    /// Cross-modality concordance.
-    pub concordance: ConcordanceCheck,
-    /// All warnings generated during detection.
     pub warnings: Vec<String>,
 }
 
-// ── Internal scan results ─────────────────────────────────────────────────────
-
 struct VcfScan {
     species: DetectedSpecies,
+    build: Option<&'static str>,
     assay: DetectedAssay,
-    titv_ratio: f64,
-    somatic_burden_per_mb: f64,
-    mutation_signature_hint: Option<String>,
-    warnings: Vec<String>,
+    somatic: bool,
 }
 
 struct BedScan {
     species: DetectedSpecies,
     assay: DetectedAssay,
-    warnings: Vec<String>,
 }
 
-struct TsvScan {
-    n_samples: usize,
-}
-
-// ── Entry point ───────────────────────────────────────────────────────────────
-
-/// Scan input files and return a best-effort `SampleContext`.
-///
-/// Never fails — all IO errors are absorbed into `SampleContext::warnings`.
+/// Scan the given files. Never fails: a file that cannot be read adds a warning.
 pub fn detect_sample_context(
-    vcf_path: Option<&Path>,
-    tsv_path: Option<&Path>,
-    bed_path: Option<&Path>,
-    atac_path: Option<&Path>,
+    vcf: Option<&Path>,
+    tsv: Option<&Path>,
+    bed: Option<&Path>,
+    atac: Option<&Path>,
 ) -> SampleContext {
-    let mut global_warnings: Vec<String> = Vec::new();
-
-    let vcf_scan = vcf_path.and_then(|p| {
-        match scan_vcf(p) {
-            Ok(s) => Some(s),
+    let mut warnings = Vec::new();
+    let mut head = |path: Option<&Path>| {
+        let path = path?;
+        match biomics_core::read_head(path, HEAD_BYTES) {
+            Ok(mut data) => {
+                // The last line may be cut off.
+                if data.len() >= HEAD_BYTES {
+                    data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+                }
+                Some(data)
+            }
             Err(e) => {
-                global_warnings.push(format!("VCF scan failed ({}): {}", p.display(), e));
+                warnings.push(format!("Cannot scan '{}': {e:#}", path.display()));
                 None
             }
         }
+    };
+    let vcf_scan = head(vcf).map(|d| scan_vcf(&d));
+    let bed_scan = head(bed).map(|d| scan_bed(&d));
+    let n_samples = head(tsv).and_then(|d| {
+        let header = ByteLines::new(&d).find(|l| !l.is_empty() && l[0] != b'#')?;
+        Some(TabFields::new(header).count() - 1)
     });
 
-    let bed_scan = bed_path.and_then(|p| {
-        match scan_bed(p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                global_warnings.push(format!("BED scan failed ({}): {}", p.display(), e));
-                None
-            }
-        }
-    });
-
-    let tsv_scan = tsv_path.and_then(|p| {
-        match scan_tsv(p) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                global_warnings.push(format!("TSV scan failed ({}): {}", p.display(), e));
-                None
-            }
-        }
-    });
-
-    // Collect all modality warnings
-    if let Some(ref v) = vcf_scan {
-        global_warnings.extend(v.warnings.iter().cloned());
-    }
-    if let Some(ref b) = bed_scan {
-        global_warnings.extend(b.warnings.iter().cloned());
-    }
-
-    // Determine species: VCF wins, then BED, then Unknown
-    let species = vcf_scan
-        .as_ref()
-        .map(|v| v.species.clone())
-        .or_else(|| bed_scan.as_ref().map(|b| b.species.clone()))
-        .unwrap_or(DetectedSpecies::Unknown);
-
-    let genomics_assay = vcf_scan.as_ref().map(|v| v.assay.clone());
-    let epigenomics_assay = bed_scan.as_ref().map(|b| b.assay.clone());
-    let titv_ratio = vcf_scan.as_ref().map(|v| v.titv_ratio);
-    let somatic_burden_per_mb = vcf_scan.as_ref().map(|v| v.somatic_burden_per_mb);
-    let mutation_signature_hint =
-        vcf_scan.as_ref().and_then(|v| v.mutation_signature_hint.clone());
-
-    // Concordance check
-    let concordance = build_concordance(
-        vcf_scan.as_ref(),
-        bed_scan.as_ref(),
-        titv_ratio,
-        &mut global_warnings,
-    );
-
-    // Preset suggestion
-    let suggested_preset = suggest_preset(
-        &species,
-        genomics_assay.as_ref(),
-        epigenomics_assay.as_ref(),
-        somatic_burden_per_mb,
-        titv_ratio,
-        tsv_scan.as_ref(),
-        vcf_path,
-        bed_path,
-        atac_path,
-    );
-
-    // Warn about single-sample TSV
-    if let Some(ref t) = tsv_scan {
-        if t.n_samples == 1 {
-            global_warnings
-                .push("Single-sample expression detected — DE analysis requires ≥2 groups".into());
+    let known = |s: DetectedSpecies| (s != DetectedSpecies::Unknown).then_some(s);
+    let vcf_species = vcf_scan.as_ref().and_then(|v| known(v.species));
+    let bed_species = bed_scan.as_ref().and_then(|b| known(b.species));
+    if let (Some(v), Some(b)) = (vcf_species, bed_species) {
+        if v != b {
+            warnings.push(format!(
+                "Species mismatch: the VCF looks like {}, the BED file like {}",
+                v.as_str(),
+                b.as_str()
+            ));
         }
     }
+    if n_samples == Some(1) {
+        warnings.push("A single expression sample: differential expression is not possible".into());
+    }
+
+    let species = vcf_species.or(bed_species).unwrap_or(DetectedSpecies::Unknown);
+    let somatic = vcf_scan.as_ref().is_some_and(|v| v.somatic);
+    let epigenomics_assay = bed_scan.as_ref().map(|b| b.assay);
+    let suggest = |preset: &str, reason: &str| {
+        Some(PresetSuggestion { preset: preset.into(), reason: reason.into() })
+    };
+    let suggested_preset = if species == DetectedSpecies::Plant {
+        suggest("plant", "plant-style chromosome names")
+    } else if somatic {
+        suggest("cancer", "the VCF contains somatic calls or a tumor/normal pair")
+    } else if vcf.is_none() && bed.is_none() && atac.is_some() {
+        suggest("atac", "ATAC-seq peaks without a VCF or methylation file")
+    } else if vcf.is_none() && epigenomics_assay == Some(DetectedAssay::WholeGenomeBisulfite) {
+        suggest("wgbs", "dense, evenly spaced CpG sites")
+    } else if vcf.is_none() && bed.is_none() && tsv.is_some() {
+        suggest("rna-seq", "expression data only")
+    } else {
+        None
+    };
 
     SampleContext {
         species,
-        genomics_assay,
+        genome_build: vcf_scan.as_ref().and_then(|v| v.build).map(str::to_string),
+        genomics_assay: vcf_scan.as_ref().map(|v| v.assay),
         epigenomics_assay,
-        somatic_burden_per_mb,
-        mutation_signature_hint,
-        titv_ratio,
+        somatic,
         suggested_preset,
-        concordance,
-        warnings: global_warnings,
+        warnings,
     }
 }
 
-// ── VCF scanning ──────────────────────────────────────────────────────────────
+fn scan_vcf(data: &[u8]) -> VcfScan {
+    // Length of chromosome 1 → build.
+    const BUILDS: [(&str, &str, DetectedSpecies); 4] = [
+        ("248956422", "GRCh38", DetectedSpecies::Human),
+        ("249250621", "GRCh37", DetectedSpecies::Human),
+        ("195471971", "GRCm38", DetectedSpecies::Mouse),
+        ("195154279", "GRCm39", DetectedSpecies::Mouse),
+    ];
+    const CODING: [&str; 5] = [
+        "missense_variant",
+        "synonymous_variant",
+        "stop_gained",
+        "frameshift_variant",
+        "inframe_",
+    ];
+    let mut build = None;
+    let mut somatic = false;
+    let mut chroms = HashSet::new();
+    let (mut annotated, mut coding, mut n) = (0u32, 0u32, 0usize);
 
-fn scan_vcf(path: &Path) -> Result<VcfScan, String> {
-    let mmap_result = try_mmap(path);
-    let data_owned: Vec<u8>;
-    let data: &[u8] = match mmap_result {
-        Ok(ref m) => m,
-        Err(_) => {
-            data_owned = std::fs::read(path).map_err(|e| e.to_string())?;
-            &data_owned
-        }
-    };
-
-    let mut chrom_set: ahash::AHashSet<String> = ahash::AHashSet::new();
-    let mut per_chrom: HashMap<String, u64> = HashMap::new();
-    let mut transitions: u64 = 0;
-    let mut transversions: u64 = 0;
-    let mut ct_transitions: u64 = 0; // C>T (or G>A)
-    let mut cg_transversions: u64 = 0; // C>G (or G>C)
-    let mut ta_transversions: u64 = 0; // T>A (or A>T)
-    let mut total_variants: u64 = 0;
-    let mut warnings: Vec<String> = Vec::new();
-
-    let mut data_lines = 0usize;
     for line in ByteLines::new(data) {
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        if data_lines >= MAX_GENOMIC_LINES {
-            break;
-        }
-        data_lines += 1;
-
-        // Parse tab-delimited fields: CHROM POS ID REF ALT ...
-        let mut fields = TabFields::new(line);
-        let chrom = match fields.next() {
-            Some(c) => c,
-            None => continue,
-        };
-        // skip POS and ID
-        fields.next(); // POS
-        fields.next(); // ID
-        let ref_allele = match fields.next() {
-            Some(r) => r,
-            None => continue,
-        };
-        let alt_allele = match fields.next() {
-            Some(a) => a,
-            None => continue,
-        };
-
-        // Ignore multi-alt / indels (only single-char ref and alt)
-        if ref_allele.len() == 1 && alt_allele.len() == 1 {
-            total_variants += 1;
-            let r = ref_allele[0].to_ascii_uppercase();
-            let a = alt_allele[0].to_ascii_uppercase();
-
-            if let Some(titv) = classify_titv(r, a) {
-                if titv {
-                    transitions += 1;
-                    // C>T signature
-                    if (r == b'C' && a == b'T') || (r == b'G' && a == b'A') {
-                        ct_transitions += 1;
-                    }
-                } else {
-                    transversions += 1;
-                    // C>G signature
-                    if (r == b'C' && a == b'G') || (r == b'G' && a == b'C') {
-                        cg_transversions += 1;
-                    }
-                    // T>A signature
-                    if (r == b'T' && a == b'A') || (r == b'A' && a == b'T') {
-                        ta_transversions += 1;
-                    }
+        let Ok(line) = std::str::from_utf8(line) else { continue };
+        if let Some(contig) = line.strip_prefix("##contig=<") {
+            let field = |key: &str| {
+                contig.trim_end_matches('>').split(',').find_map(|f| f.strip_prefix(key))
+            };
+            if let Some(id) = field("ID=") {
+                chroms.insert(id.to_string());
+                if normalize_chrom(id) == "1" {
+                    build = BUILDS.iter().find(|b| Some(b.0) == field("length="));
                 }
             }
+        } else if line.starts_with("##") {
+            let l = line.to_ascii_lowercase();
+            somatic |= l.starts_with("##tumor_sample=") || l.starts_with("##info=<id=somatic,");
+        } else if line.starts_with('#') {
+            let names: Vec<String> = line.split('\t').skip(9).map(str::to_ascii_lowercase).collect();
+            somatic |= names.iter().any(|n| n.contains("tumor") || n.contains("tumour"));
+        } else if !line.is_empty() {
+            n += 1;
+            if n > MAX_RECORDS {
+                break;
+            }
+            let mut fields = line.split('\t');
+            chroms.insert(fields.next().unwrap_or("").to_string());
+            let info = fields.nth(6).unwrap_or("");
+            if ["CSQ=", "ANN=", "BCSQ="].iter().any(|k| info.contains(k)) {
+                annotated += 1;
+                coding += u32::from(CODING.iter().any(|c| info.contains(c)));
+            }
         }
-
-        let chrom_str = match std::str::from_utf8(chrom) {
-            Ok(s) => s.to_string(),
-            Err(_) => continue,
-        };
-        chrom_set.insert(chrom_str.clone());
-        *per_chrom.entry(chrom_str).or_insert(0) += 1;
     }
 
-    let titv_ratio = transitions as f64 / transversions.max(1) as f64;
-
-    // Somatic burden estimate: total SNVs / ~3000 Mb (human genome size)
-    let somatic_burden_per_mb = total_variants as f64 / 3000.0;
-
-    // Mutation signature hints
-    let mutation_signature_hint = {
-        let mut hint: Option<String> = None;
-        if transitions > 0 {
-            let ct_frac = ct_transitions as f64 / transitions as f64;
-            if ct_frac > 0.60 {
-                hint = Some("C>T predominant (aging/UV signature SBS1/SBS7)".into());
-            }
-        }
-        if hint.is_none() && transversions > 0 {
-            let cg_frac = cg_transversions as f64 / transversions as f64;
-            if cg_frac > 0.20 {
-                hint = Some("C>G predominant (tobacco/SBS4 signature)".into());
-            }
-        }
-        if hint.is_none() && transversions > 0 {
-            let ta_frac = ta_transversions as f64 / transversions as f64;
-            if ta_frac > 0.15 {
-                hint = Some("T>A predominant (SBS22/aflatoxin)".into());
-            }
-        }
-        hint
+    // About 1 % of the genome is coding, but most of an exome capture is.
+    let assay = match (annotated, f64::from(coding) / f64::from(annotated.max(1))) {
+        (100.., 0.2..) => DetectedAssay::WholeExomeSeq,
+        (100.., ..0.05) => DetectedAssay::WholeGenomeSeq,
+        _ => DetectedAssay::Unknown,
     };
-
-    // Species detection
-    let species = detect_species_from_chroms(&chrom_set);
-
-    // WGS vs WES via CV of per-chrom counts
-    let assay = if per_chrom.len() >= 5 {
-        let cv = coefficient_of_variation(&per_chrom);
-        if cv > 1.5 {
-            warnings.push(format!(
-                "VCF: high per-chrom CV ({:.2}) suggests WES capture rather than WGS",
-                cv
-            ));
-            DetectedAssay::WholeExomeSeq
-        } else {
-            DetectedAssay::WholeGenomeSeq
-        }
-    } else {
-        warnings.push(format!(
-            "VCF: only {} chromosomes in scanned lines — cannot distinguish WGS/WES",
-            per_chrom.len()
-        ));
-        DetectedAssay::Unknown
-    };
-
-    // Ti/Tv range warnings
-    if titv_ratio < 1.5 {
-        warnings.push(format!(
-            "Ti/Tv ratio {:.2} is unusually low (expected ≥1.8 for human WGS)",
-            titv_ratio
-        ));
-    } else if titv_ratio > 3.0 {
-        warnings.push(format!(
-            "Ti/Tv ratio {:.2} is unusually high (expected ≤3.0)",
-            titv_ratio
-        ));
-    }
-
-    Ok(VcfScan {
-        species,
+    VcfScan {
+        species: build.map_or_else(|| species_from_names(&chroms), |b| b.2),
+        build: build.map(|b| b.1),
         assay,
-        titv_ratio,
-        somatic_burden_per_mb,
-        mutation_signature_hint,
-        warnings,
-    })
-}
-
-/// Returns Some(true)=transition, Some(false)=transversion, None=skip.
-#[inline]
-fn classify_titv(r: u8, a: u8) -> Option<bool> {
-    match (r, a) {
-        // Transitions: purines or pyrimidines exchanged
-        (b'A', b'G') | (b'G', b'A') | (b'C', b'T') | (b'T', b'C') => Some(true),
-        // Transversions: purine <-> pyrimidine
-        (b'A', b'C')
-        | (b'C', b'A')
-        | (b'A', b'T')
-        | (b'T', b'A')
-        | (b'G', b'C')
-        | (b'C', b'G')
-        | (b'G', b'T')
-        | (b'T', b'G') => Some(false),
-        _ => None,
+        somatic,
     }
 }
 
-// ── BED scanning ──────────────────────────────────────────────────────────────
-
-fn scan_bed(path: &Path) -> Result<BedScan, String> {
-    let mmap_result = try_mmap(path);
-    let data_owned: Vec<u8>;
-    let data: &[u8] = match mmap_result {
-        Ok(ref m) => m,
-        Err(_) => {
-            data_owned = std::fs::read(path).map_err(|e| e.to_string())?;
-            &data_owned
-        }
-    };
-
-    let mut chrom_set: ahash::AHashSet<String> = ahash::AHashSet::new();
-    let mut per_chrom: HashMap<String, u64> = HashMap::new();
-    let mut total_sites: u64 = 0;
-    let mut warnings: Vec<String> = Vec::new();
-
-    let mut data_lines = 0usize;
+fn scan_bed(data: &[u8]) -> BedScan {
+    let mut chroms = HashSet::new();
+    let mut last: Option<(&str, u64)> = None;
+    let mut gaps = Vec::new();
+    let mut n = 0;
     for line in ByteLines::new(data) {
-        if line.is_empty() || line[0] == b'#' || line.starts_with(b"track") || line.starts_with(b"browser") {
+        let Ok(line) = std::str::from_utf8(line) else { continue };
+        let mut fields = line.split('\t');
+        let (Some(chrom), Some(Ok(start))) = (fields.next(), fields.next().map(str::parse::<u64>))
+        else {
             continue;
-        }
-        if data_lines >= MAX_GENOMIC_LINES {
+        };
+        n += 1;
+        if n > MAX_RECORDS {
             break;
         }
-        data_lines += 1;
-
-        let mut fields = TabFields::new(line);
-        let chrom = match fields.next() {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let chrom_str = match std::str::from_utf8(chrom) {
-            Ok(s) => s.to_string(),
-            Err(_) => continue,
-        };
-        chrom_set.insert(chrom_str.clone());
-        *per_chrom.entry(chrom_str).or_insert(0) += 1;
-        total_sites += 1;
-    }
-
-    let species = detect_species_from_chroms(&chrom_set);
-
-    // WGBS vs RRBS: use CV and total site count
-    let assay = if per_chrom.len() >= 5 {
-        let cv = coefficient_of_variation(&per_chrom);
-        if total_sites < 2000 || cv > 1.5 {
-            warnings.push(format!(
-                "BED: RRBS pattern detected (sites={}, CV={:.2})",
-                total_sites, cv
-            ));
-            DetectedAssay::ReducedRepresentationBisulfite
-        } else if cv < 0.5 {
-            DetectedAssay::WholeGenomeBisulfite
-        } else {
-            // Ambiguous — lean toward WGBS unless total sites is very low
-            if total_sites < 2_000_000 {
-                warnings.push(format!(
-                    "BED: moderate CV ({:.2}) — possible RRBS; site count={}",
-                    cv, total_sites
-                ));
-                DetectedAssay::ReducedRepresentationBisulfite
-            } else {
-                DetectedAssay::WholeGenomeBisulfite
+        chroms.insert(chrom.to_string());
+        if let Some((c, s)) = last {
+            if c == chrom && start > s {
+                gaps.push(start - s);
             }
         }
-    } else {
-        warnings.push(format!(
-            "BED: only {} chromosomes in scanned lines — cannot distinguish WGBS/RRBS",
-            per_chrom.len()
-        ));
+        last = Some((chrom, start));
+    }
+
+    // Whole-genome data hits nearly every CpG (about one per 100 bp); RRBS has
+    // dense clusters far apart; arrays are sparse throughout.
+    let assay = if gaps.len() < 1000 {
         DetectedAssay::Unknown
+    } else {
+        gaps.sort_unstable();
+        let (median, p95) = (gaps[gaps.len() / 2], gaps[gaps.len() * 95 / 100]);
+        match (median, p95) {
+            (..=150, ..=1500) => DetectedAssay::WholeGenomeBisulfite,
+            (..=60, _) => DetectedAssay::ReducedRepresentationBisulfite,
+            _ => DetectedAssay::Unknown,
+        }
     };
-
-    Ok(BedScan {
-        species,
-        assay,
-        warnings,
-    })
+    BedScan { species: species_from_names(&chroms), assay }
 }
 
-// ── TSV scanning ──────────────────────────────────────────────────────────────
-
-fn scan_tsv(path: &Path) -> Result<TsvScan, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let reader = BufReader::new(file);
-
-    let mut n_samples = 0usize;
-    for (i, line) in reader.lines().enumerate() {
-        if i >= MAX_TSV_LINES {
-            break;
-        }
-        let line = line.map_err(|e| e.to_string())?;
-        if i == 0 {
-            // Header row: count columns (all after gene/first column = samples)
-            let ncols = line.split('\t').count();
-            n_samples = ncols.saturating_sub(1);
-        }
-    }
-
-    Ok(TsvScan { n_samples })
-}
-
-// ── Species detection ─────────────────────────────────────────────────────────
-
-fn detect_species_from_chroms(chroms: &ahash::AHashSet<String>) -> DetectedSpecies {
-    if chroms.is_empty() {
-        return DetectedSpecies::Unknown;
-    }
-
-    // Plant: chromosome names with capital "Chr" prefix (Arabidopsis Chr1–Chr5)
-    let has_capital_chr = chroms.iter().any(|c| c.starts_with("Chr"));
-    if has_capital_chr {
+/// Species from chromosome names alone. In a sorted file the leading records
+/// often cover chromosome 1 only, which says nothing.
+fn species_from_names(chroms: &HashSet<String>) -> DetectedSpecies {
+    if chroms.iter().any(|c| c.strip_prefix("Chr").is_some_and(|r| r.parse::<u32>().is_ok())) {
         return DetectedSpecies::Plant;
     }
-
-    // Determine max numeric chromosome number from names like "chr1", "chrX", "1", "22"
-    let max_num = chroms.iter().filter_map(|c| {
-        let stripped = c
-            .trim_start_matches("chr")
-            .trim_start_matches("Chr");
-        stripped.parse::<u32>().ok()
-    }).max();
-
-    let has_lowercase_chr_prefix = chroms.iter().any(|c| c.starts_with("chr") && !c.starts_with("Chr"));
-    let has_no_prefix_numeric = chroms.iter().any(|c| c.parse::<u32>().is_ok());
-
-    match max_num {
-        Some(n) if n > 19 => {
-            // Only human has chromosomes 20, 21, 22
-            DetectedSpecies::Human
-        }
-        Some(n) if n <= 19 && has_lowercase_chr_prefix => {
-            // Could be mouse (chr1–chr19) or human (might not have scanned chr20+ yet)
-            // Mouse has exactly chr1–chr19 + chrX + chrY; human also has chr1–chr19
-            // Conservative: if we see exactly ≤19 numbered chroms with "chr" prefix,
-            // treat as ambiguous but lean mouse if no "chr20"+ present
-            let _ = n;
-            DetectedSpecies::Mouse
-        }
-        Some(_) if has_no_prefix_numeric => {
-            // No prefix, numeric: human standard (1..22, X, Y)
-            DetectedSpecies::Human
-        }
+    let numbers: HashSet<u32> = chroms.iter().filter_map(|c| normalize_chrom(c).parse().ok()).collect();
+    let sex = chroms.iter().any(|c| normalize_chrom(c) == "X");
+    match numbers.iter().max() {
+        Some(22) => DetectedSpecies::Human,
+        Some(19) if numbers.len() == 19 && sex => DetectedSpecies::Mouse,
         _ => DetectedSpecies::Unknown,
     }
 }
 
-// ── Statistical helpers ───────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn coefficient_of_variation(counts: &HashMap<String, u64>) -> f64 {
-    if counts.len() < 2 {
-        return 0.0;
-    }
-    let vals: Vec<f64> = counts.values().map(|&v| v as f64).collect();
-    let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
-    if mean == 0.0 {
-        return 0.0;
-    }
-    let variance = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
-    variance.sqrt() / mean
-}
-
-// ── Memory-map helper ─────────────────────────────────────────────────────────
-
-fn try_mmap(path: &Path) -> Result<memmap2::Mmap, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    // SAFETY: we treat the mapped memory as read-only bytes
-    unsafe { memmap2::Mmap::map(&file).map_err(|e| e.to_string()) }
-}
-
-// ── Concordance ───────────────────────────────────────────────────────────────
-
-fn build_concordance(
-    vcf: Option<&VcfScan>,
-    bed: Option<&BedScan>,
-    titv_ratio: Option<f64>,
-    warnings: &mut Vec<String>,
-) -> ConcordanceCheck {
-    let mut concordance_warnings: Vec<String> = Vec::new();
-
-    // Species concordance
-    let species_concordant = match (vcf, bed) {
-        (Some(v), Some(b)) => {
-            let ok = v.species == b.species || v.species == DetectedSpecies::Unknown || b.species == DetectedSpecies::Unknown;
-            if !ok {
-                let msg = format!(
-                    "Species mismatch: VCF suggests {:?} but BED suggests {:?}",
-                    v.species, b.species
-                );
-                concordance_warnings.push(msg.clone());
-                warnings.push(msg);
-            }
-            ok
-        }
-        _ => true,
-    };
-
-    // Ti/Tv expression concordance
-    let titv_expression_concordant = match titv_ratio {
-        Some(r) if r < 1.0 => {
-            let msg = format!(
-                "Ti/Tv ratio {:.2} < 1.0 — possible RNA editing artifact or data quality issue",
-                r
-            );
-            concordance_warnings.push(msg.clone());
-            warnings.push(msg);
-            false
-        }
-        _ => true,
-    };
-
-    ConcordanceCheck {
-        species_concordant,
-        titv_expression_concordant,
-        warnings: concordance_warnings,
-    }
-}
-
-// ── Preset suggestion ─────────────────────────────────────────────────────────
-
-#[allow(clippy::too_many_arguments)]
-fn suggest_preset(
-    species: &DetectedSpecies,
-    genomics_assay: Option<&DetectedAssay>,
-    epigenomics_assay: Option<&DetectedAssay>,
-    somatic_burden_per_mb: Option<f64>,
-    titv_ratio: Option<f64>,
-    tsv_scan: Option<&TsvScan>,
-    vcf_path: Option<&Path>,
-    bed_path: Option<&Path>,
-    atac_path: Option<&Path>,
-) -> Option<PresetSuggestion> {
-    let mut candidates: Vec<PresetSuggestion> = Vec::new();
-
-    // ATAC: strongest signal — explicit atac path given
-    if atac_path.is_some() {
-        candidates.push(PresetSuggestion {
-            preset: "atac".into(),
-            confidence: 0.90,
-            reasons: vec!["ATAC-seq narrowPeak file provided".into()],
-        });
+    #[test]
+    fn a_sorted_human_file_is_not_taken_for_mouse() {
+        let head = b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\n";
+        assert_eq!(scan_vcf(head).species, DetectedSpecies::Unknown);
+        let with_contig =
+            [b"##contig=<ID=chr1,length=248956422>\n".as_slice(), head.as_slice()].concat();
+        let s = scan_vcf(&with_contig);
+        assert_eq!((s.species, s.build), (DetectedSpecies::Human, Some("GRCh38")));
     }
 
-    // Plant
-    if *species == DetectedSpecies::Plant {
-        candidates.push(PresetSuggestion {
-            preset: "plant".into(),
-            confidence: 0.95,
-            reasons: vec!["Plant chromosome names detected (Chr1–Chr5 pattern)".into()],
-        });
+    #[test]
+    fn exomes_are_recognised_by_their_annotation() {
+        let vcf = |csq: &str| -> String {
+            (0..200).map(|i| format!("1\t{i}\t.\tA\tG\t50\tPASS\tANN=G|{csq}|x\n")).collect()
+        };
+        assert_eq!(scan_vcf(vcf("missense_variant").as_bytes()).assay, DetectedAssay::WholeExomeSeq);
+        assert_eq!(scan_vcf(vcf("intron_variant").as_bytes()).assay, DetectedAssay::WholeGenomeSeq);
     }
 
-    // WGBS
-    if let Some(DetectedAssay::WholeGenomeBisulfite) = epigenomics_assay {
-        candidates.push(PresetSuggestion {
-            preset: "wgbs".into(),
-            confidence: 0.90,
-            reasons: vec!["WGBS pattern detected in BED (uniform per-chrom distribution)".into()],
-        });
+    #[test]
+    fn tumor_normal_pairs_suggest_the_cancer_preset() {
+        let s = scan_vcf(b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL\tTUMOR\n");
+        assert!(s.somatic);
     }
 
-    // Clinical: human + WES
-    if *species == DetectedSpecies::Human {
-        if let Some(DetectedAssay::WholeExomeSeq) = genomics_assay {
-            candidates.push(PresetSuggestion {
-                preset: "clinical".into(),
-                confidence: 0.80,
-                reasons: vec![
-                    "Human chromosomes detected".into(),
-                    "WES capture pattern detected (high per-chrom variant CV)".into(),
-                ],
-            });
-        }
+    #[test]
+    fn bisulfite_assays_differ_in_spacing() {
+        let bed = |gap: &dyn Fn(u64) -> u64| -> String {
+            let mut pos = 0;
+            (0..3000)
+                .map(|i| {
+                    pos += gap(i);
+                    format!("chr1\t{pos}\t{}\t50\n", pos + 1)
+                })
+                .collect()
+        };
+        let assay = |s: String| scan_bed(s.as_bytes()).assay;
+        assert_eq!(assay(bed(&|_| 90)), DetectedAssay::WholeGenomeBisulfite);
+        let rrbs = |i: u64| if i.is_multiple_of(12) { 9000 } else { 14 };
+        assert_eq!(assay(bed(&rrbs)), DetectedAssay::ReducedRepresentationBisulfite);
+        assert_eq!(assay(bed(&|_| 4000)), DetectedAssay::Unknown);
     }
-
-    // Cancer: somatic burden OR aberrant Ti/Tv
-    {
-        let mut cancer_reasons: Vec<String> = Vec::new();
-        let mut cancer_signals = 0u32;
-
-        if let Some(burden) = somatic_burden_per_mb {
-            if burden > 10.0 {
-                cancer_reasons.push(format!(
-                    "High somatic burden estimate {:.1} variants/Mb (>10 suggests cancer)",
-                    burden
-                ));
-                cancer_signals += 2;
-            }
-        }
-        if let Some(titv) = titv_ratio {
-            if !(1.8..=2.5).contains(&titv) {
-                cancer_reasons.push(format!(
-                    "Ti/Tv ratio {:.2} outside normal range [1.8, 2.5]",
-                    titv
-                ));
-                cancer_signals += 1;
-            }
-        }
-
-        if cancer_signals > 0 {
-            let confidence = match cancer_signals {
-                1 => 0.55,
-                2 => 0.75,
-                _ => 0.85,
-            };
-            candidates.push(PresetSuggestion {
-                preset: "cancer".into(),
-                confidence,
-                reasons: cancer_reasons,
-            });
-        }
-    }
-
-    // RNA-seq: only TSV provided, no VCF and no BED
-    if vcf_path.is_none() && bed_path.is_none() && tsv_scan.is_some() {
-        candidates.push(PresetSuggestion {
-            preset: "rna-seq".into(),
-            confidence: 0.85,
-            reasons: vec!["Only transcriptomics input provided — no genomics/epigenomics".into()],
-        });
-    }
-
-    // Pick best candidate by confidence; require ≥0.5 to suggest
-    candidates
-        .into_iter()
-        .filter(|c| c.confidence >= 0.5)
-        .max_by(|a, b| a.confidence.partial_cmp(&b.confidence).unwrap_or(std::cmp::Ordering::Equal))
 }

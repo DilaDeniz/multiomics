@@ -12,7 +12,9 @@
 //!   cargo bench --bench info_parser -p biomics_core
 
 use biomics_core::parse::{info_value_bytes, InfoMultiParser};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use std::hint::black_box;
+
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 // ── INFO test strings ─────────────────────────────────────────────────────────
 
@@ -77,6 +79,7 @@ fn bcftools_style<'a>(info: &'a [u8], target_keys: &[&[u8]]) -> Vec<Option<&'a [
 // ── Competitor C: repeated info_value_bytes ───────────────────────────────────
 // What naive Rust code (and most Rust VCF libs) does — call per-key scan N times.
 
+#[allow(clippy::type_complexity)]
 fn repeated_memchr_9x(info: &[u8]) -> (Option<&[u8]>, Option<&[u8]>, Option<&[u8]>) {
     let svtype = info_value_bytes(info, b"SVTYPE");
     let cn = info_value_bytes(info, b"CN");

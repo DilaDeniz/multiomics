@@ -1,73 +1,54 @@
 use std::sync::{Arc, Mutex};
 
-/// Current phase of the analysis pipeline.
-#[derive(Debug, Clone, PartialEq, Default)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Phase {
     #[default]
-    Idle,
-    Genomics,
-    Transcriptomics,
-    Epigenomics,
+    Starting,
+    Primary,
+    Modules,
     Integration,
     Done,
-    Error(String),
 }
 
 impl Phase {
-    pub fn label(&self) -> &str {
+    pub fn label(self) -> &'static str {
         match self {
-            Phase::Idle => "Idle",
-            Phase::Genomics => "Genomics Analysis",
-            Phase::Transcriptomics => "Transcriptomics Analysis",
-            Phase::Epigenomics => "Epigenomics Analysis",
-            Phase::Integration => "Integration Layer",
+            Phase::Starting => "Starting",
+            Phase::Primary => "Reading the input files",
+            Phase::Modules => "Additional analyses",
+            Phase::Integration => "Integration",
             Phase::Done => "Complete",
-            Phase::Error(_) => "Error",
         }
     }
 }
 
-/// Shared mutable state written by the pipeline thread and read by the TUI renderer.
-///
-/// The `Mutex` hold time is always sub-microsecond (copy of primitives + push to insight vec),
-/// so there is no meaningful contention.
-#[derive(Debug, Default)]
+/// Progress of one input file.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gauge {
+    pub pct: f64,
+    /// Records per second.
+    pub rps: f64,
+    /// No such input was given.
+    pub skipped: bool,
+}
+
+/// State written by the pipeline thread and drawn by the TUI.
+#[derive(Debug, Clone, Default)]
 pub struct AppState {
     pub phase: Phase,
-
-    pub genomics_pct: f64,
-    pub genomics_rps: f64,
-
-    pub transcr_pct: f64,
-    pub transcr_rps: f64,
-
-    pub epigen_pct: f64,
-    pub epigen_rps: f64,
-
+    pub genomics: Gauge,
+    pub transcriptomics: Gauge,
+    pub epigenomics: Gauge,
     pub integration_pct: f64,
-
-    pub elapsed_secs: u64,
-    pub eta_secs: Option<u64>,
-
-    /// Last 8 insight strings for the live feed, newest first.
-    pub insights_live: Vec<String>,
-
-    pub error: Option<String>,
-    pub done: bool,
+    /// Newest first.
+    pub insights: Vec<String>,
 }
 
 impl AppState {
-    pub fn push_insight(&mut self, msg: String) {
-        self.insights_live.insert(0, msg);
-        self.insights_live.truncate(8);
+    pub fn push_insight(&mut self, msg: String, max: usize) {
+        self.insights.insert(0, msg);
+        self.insights.truncate(max);
     }
 }
 
-/// Thread-safe handle to the shared application state.
 pub type SharedState = Arc<Mutex<AppState>>;
-
-/// Create a new shared state handle.
-pub fn new_shared_state() -> SharedState {
-    Arc::new(Mutex::new(AppState::default()))
-}

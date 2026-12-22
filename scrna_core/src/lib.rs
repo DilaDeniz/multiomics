@@ -5,7 +5,7 @@
 //!
 //! # References
 //! - Lun ATL, et al. (2016) Genome Biology 17:75 (scran)
-//! - Stuart T, et al. (2019) Cell 177:1888 (Seurat v3 HVG)
+//! - Satija R, et al. (2015) Nature Biotechnology 33:495 (variable genes)
 //! - Traag VA, et al. (2019) Sci Reports 9:5233 (Leiden)
 
 pub mod cellcomm;
@@ -37,14 +37,14 @@ pub use harmony::{harmony_integrate, HarmonyResult};
 pub use hvg::select_hvg;
 pub use io::mex::{parse_10x_mex, CsrMatrix};
 pub use multimodal::{clr_normalize_adt, parse_adt_matrix, run_wnn, CiteseqData, WnnResult};
-pub use normalize::{log_normalize, scran_size_factors};
+pub use normalize::{library_size_factors, log_normalize, scran_size_factors};
 pub use pseudotime::{compute_pseudotime, PseudotimeResult};
 pub use qc::{compute_qc, default_qc_filter, filter_cells, CellQc};
 pub use spatial::{
     find_spatially_variable_genes, load_visium_dir, morans_i, parse_spot_matrix,
     parse_visium_positions, run_spatial_analysis, SpatialResult, SpatiallyVariableGene, Spot,
 };
-pub use types::SingleCellSummary;
+pub use types::{ScrnaOptions, SingleCellSummary};
 pub use umap::{compute_fuzzy_graph, compute_fuzzy_graph_from_knn, run_umap, run_umap_from_graph, umap_from_pca, UmapResult};
 pub use umap_gpu::run_umap_gpu;
 pub use velocity::{compute_rna_velocity, velocity_graph, GeneVelocity, VelocityResult};
@@ -52,10 +52,7 @@ pub use velocity::{compute_rna_velocity, velocity_graph, GeneVelocity, VelocityR
 use anyhow::Result;
 use ndarray::Array2;
 
-/// Run the full scRNA-seq analysis pipeline on a 10x MEX directory.
-///
-/// Steps: parse → QC filter → scran normalization → HVG selection →
-/// truncated PCA → KNN graph → Leiden clustering → Wilcoxon markers → summarize.
+/// Run the scRNA-seq pipeline without UMAP; see [`run_scrna_pipeline_with`].
 pub fn run_scrna_pipeline(
     mex_dir: &std::path::Path,
     n_hvg: usize,
@@ -63,98 +60,94 @@ pub fn run_scrna_pipeline(
     k_neighbors: usize,
     leiden_resolution: f64,
 ) -> Result<SingleCellSummary> {
-    // 1. Parse MEX format
+    let opts = ScrnaOptions {
+        n_hvg,
+        n_pca: n_pca_components,
+        n_neighbors: k_neighbors,
+        leiden_resolution,
+        umap_neighbors: None,
+        use_gpu: false,
+    };
+    run_scrna_pipeline_with(mex_dir, &opts)
+}
+
+/// Run the full scRNA-seq analysis pipeline on a 10x MEX directory.
+///
+/// Steps: parse → QC filter → scran normalization → HVG selection →
+/// truncated PCA → KNN graph → Leiden clustering → Wilcoxon markers → UMAP.
+pub fn run_scrna_pipeline_with(
+    mex_dir: &std::path::Path,
+    opts: &ScrnaOptions,
+) -> Result<SingleCellSummary> {
     log::info!("Parsing 10x MEX directory: {}", mex_dir.display());
-    let raw_matrix = parse_10x_mex(mex_dir)?;
-    let n_cells_raw = raw_matrix.n_cols;
-    let n_genes = raw_matrix.n_rows;
+    let raw = parse_10x_mex(mex_dir)?;
+    let mut qc = compute_qc(&raw);
+    default_qc_filter(&mut qc);
+    // A barcode without counts cannot be normalised.
+    qc.iter_mut().filter(|c| c.total_counts == 0).for_each(|c| c.pass = false);
+    let cells = filter_cells(&raw, &qc);
+    log::info!("{} of {} cells pass QC", cells.n_cols, raw.n_cols);
+    anyhow::ensure!(cells.n_cols >= 3, "only {} cells pass QC; at least 3 are needed", cells.n_cols);
 
-    // 2. QC
-    log::info!("Computing QC metrics for {} cells", n_cells_raw);
-    let mut qc_metrics = compute_qc(&raw_matrix);
-    default_qc_filter(&mut qc_metrics);
-    let filtered = filter_cells(&raw_matrix, &qc_metrics);
-    let n_cells_after_qc = filtered.n_cols;
-    log::info!("{} cells retained after QC", n_cells_after_qc);
+    let size_factors = scran_size_factors(&cells, &[21, 41, 61, 81, 101])?;
+    let norm = log_normalize(&cells, &size_factors)?;
 
-    // 3. Normalize
-    log::info!("Computing scran size factors");
-    let pool_sizes = vec![20, 40, 60, 80, 100];
-    let size_factors = scran_size_factors(&filtered, &pool_sizes)?;
-    let norm = log_normalize(&filtered, &size_factors)?;
+    let hvg = select_hvg(&norm, opts.n_hvg);
+    anyhow::ensure!(!hvg.is_empty(), "no gene varies between the cells");
+    let hvg_matrix = select_columns(&norm, &hvg);
+    let embedding = truncated_pca(&hvg_matrix, opts.n_pca);
+    let knn = build_knn_graph(&embedding, opts.n_neighbors);
+    let clusters = leiden_cluster(&knn, opts.leiden_resolution);
+    let n_clusters = clusters.iter().max().map_or(0, |m| m + 1);
+    log::info!("{} variable genes, {n_clusters} clusters", hvg.len());
 
-    // 4. HVG selection
-    let n_hvg_actual = n_hvg.min(n_genes);
-    log::info!("Selecting {} highly variable genes", n_hvg_actual);
-    let hvg_indices = select_hvg(&norm, n_hvg_actual);
-    let n_hvg_selected = hvg_indices.len();
+    let hvg_names: Vec<String> = hvg.iter().map(|&i| cells.features[i].clone()).collect();
+    let mut markers = find_cluster_markers(&hvg_matrix, &clusters, &hvg_names, 0.1);
+    markers.retain(|m| m.log2_fold_change > 0.0 && m.padj < 0.05);
+    markers.sort_by(|a, b| {
+        (a.cluster.cmp(&b.cluster))
+            .then(a.p_value.total_cmp(&b.p_value))
+            .then(b.auc.total_cmp(&a.auc))
+            .then_with(|| a.gene_id.cmp(&b.gene_id))
+    });
+    let mut kept = vec![0; n_clusters as usize];
+    markers.retain(|m| {
+        kept[m.cluster as usize] += 1;
+        kept[m.cluster as usize] <= 3
+    });
 
-    // Extract HVG submatrix [n_cells, n_hvg]
-    let hvg_matrix = select_columns(&norm, &hvg_indices);
-
-    // 5. Truncated PCA
-    let n_pca = n_pca_components.min(n_hvg_selected).min(n_cells_after_qc);
-    log::info!("Running truncated PCA ({} components)", n_pca);
-    let embedding = truncated_pca(&hvg_matrix, n_pca);
-
-    // 6. KNN graph
-    log::info!("Building KNN graph (k={})", k_neighbors);
-    let knn = build_knn_graph(&embedding, k_neighbors);
-
-    // 7. Leiden clustering
-    log::info!(
-        "Running Leiden clustering (resolution={})",
-        leiden_resolution
-    );
-    let cluster_labels = leiden_cluster(&knn, leiden_resolution);
-    let n_clusters = cluster_labels.iter().max().copied().unwrap_or(0) + 1;
-    log::info!("Found {} clusters", n_clusters);
-
-    // 8. Marker genes (Wilcoxon)
-    log::info!("Finding cluster markers");
-    let hvg_names: Vec<String> = hvg_indices
-        .iter()
-        .map(|&i| {
-            filtered
-                .features
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| format!("gene_{i}"))
-        })
-        .collect();
-    let all_markers = find_cluster_markers(&hvg_matrix, &cluster_labels, &hvg_names, 0.1);
-
-    // Top 3 markers per cluster by p-value
-    let mut top_markers: Vec<ClusterMarker> = Vec::new();
-    for cid in 0..n_clusters {
-        let mut cluster_markers: Vec<&ClusterMarker> =
-            all_markers.iter().filter(|m| m.cluster == cid).collect();
-        cluster_markers.sort_by(|a, b| {
-            a.p_value
-                .partial_cmp(&b.p_value)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for m in cluster_markers.into_iter().take(3) {
-            top_markers.push(m.clone());
+    let umap = match opts.umap_neighbors {
+        Some(k) => {
+            let data = embedding.mapv(f64::from);
+            let k = k.clamp(2, cells.n_cols - 1);
+            let result = if opts.use_gpu {
+                run_umap_gpu(&data, k, 200, 0.1, 1.0, 42)?
+            } else {
+                run_umap(&data, k, 200, 0.1, 1.0, 42)?
+            };
+            Some(result.embedding.rows().into_iter().map(|r| [r[0] as f32, r[1] as f32]).collect())
         }
-    }
+        None => None,
+    };
 
-    // Compute medians for summary
-    let passing_qc: Vec<&CellQc> = qc_metrics.iter().filter(|c| c.pass).collect();
-    let mut gene_counts: Vec<f64> = passing_qc.iter().map(|c| c.n_genes as f64).collect();
-    let mut count_totals: Vec<f64> = passing_qc.iter().map(|c| c.total_counts as f64).collect();
-    let median_genes = median_f64(&mut gene_counts);
-    let median_counts = median_f64(&mut count_totals);
-
+    let mut cluster_sizes = vec![0; n_clusters as usize];
+    clusters.iter().for_each(|&c| cluster_sizes[c as usize] += 1);
+    let passing = || qc.iter().filter(|c| c.pass);
     Ok(SingleCellSummary {
-        n_cells_raw,
-        n_cells_after_qc,
-        n_genes,
-        n_hvg: n_hvg_selected,
+        n_cells_raw: raw.n_cols,
+        n_cells_after_qc: cells.n_cols,
+        n_genes: raw.n_rows,
+        n_hvg: hvg.len(),
         n_clusters,
-        median_genes_per_cell: median_genes,
-        median_counts_per_cell: median_counts,
-        top_markers,
+        median_genes_per_cell: median_f64(&mut passing().map(|c| c.n_genes as f64).collect::<Vec<_>>()),
+        median_counts_per_cell: median_f64(
+            &mut passing().map(|c| c.total_counts as f64).collect::<Vec<_>>(),
+        ),
+        cluster_sizes,
+        top_markers: markers,
+        barcodes: cells.barcodes,
+        clusters,
+        umap,
     })
 }
 
@@ -203,11 +196,17 @@ pub fn truncated_pca(matrix: &Array2<f32>, n_components: usize) -> Array2<f32> {
     // Step 3: Y = centered @ Omega  [n_cells, l]
     let y = mat_mul_f32(&centered, &omega);
 
-    // Step 4: QR decomposition of Y → Q [n_cells, l]
-    let q = qr_orthonormalize(y);
+    // Step 4: QR decomposition of Y → Q [n_cells, l], sharpened by power
+    // iterations (Algorithm 4.4) because expression spectra decay slowly
+    let transposed = contiguous_t(&centered);
+    let mut q = qr_orthonormalize(y);
+    for _ in 0..4 {
+        let z = qr_orthonormalize(mat_mul_f32(&transposed, &q));
+        q = qr_orthonormalize(mat_mul_f32(&centered, &z));
+    }
 
     // Step 5: B = Q^T @ centered  [l, n_genes]
-    let b = mat_mul_f32(&q.t().to_owned(), &centered);
+    let b = mat_mul_f32(&contiguous_t(&q), &centered);
 
     // Step 6: SVD of small B [l, n_genes] via power iteration / Gram matrix approach
     svd_embedding(&q, &b, k)
@@ -221,8 +220,7 @@ fn svd_embedding(q: &Array2<f32>, b: &Array2<f32>, k: usize) -> Array2<f32> {
     let k = k.min(l);
 
     // Gram matrix C = B @ B^T  [l, l]
-    let b_t = b.t().to_owned();
-    let c = mat_mul_f32(b, &b_t);
+    let c = mat_mul_f32(b, &contiguous_t(b));
 
     // Power iteration eigen-decomposition of symmetric C
     let (eigvecs, eigvals) = symmetric_eigen(&c, k);
@@ -260,8 +258,7 @@ fn symmetric_eigen(c: &Array2<f32>, k: usize) -> (Array2<f32>, Vec<f32>) {
         let mut v = init_vec(l, j as u64 + 1);
         normalize_vec(&mut v);
 
-        // Power iteration: 30 steps
-        for _ in 0..30 {
+        for _ in 0..200 {
             v = mat_vec_mul(&residual, &v);
             normalize_vec(&mut v);
         }
@@ -318,6 +315,11 @@ fn mat_vec_mul(m: &Array2<f32>, v: &[f32]) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Transpose in row-major order; `to_owned` would keep the column-major layout.
+fn contiguous_t(m: &Array2<f32>) -> Array2<f32> {
+    m.t().as_standard_layout().into_owned()
 }
 
 /// Cache-blocked matrix multiplication: A [m,k] × B [k,n] → C [m,n].

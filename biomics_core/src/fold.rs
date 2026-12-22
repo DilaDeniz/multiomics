@@ -48,11 +48,9 @@ impl ProgressEvent {
 #[inline]
 fn chunk_size_for<T>() -> usize {
     let record_size = std::mem::size_of::<T>();
-    if record_size == 0 {
-        DEFAULT_CHUNK
-    } else {
-        (TARGET_CHUNK_BYTES / record_size).max(1)
-    }
+    TARGET_CHUNK_BYTES
+        .checked_div(record_size)
+        .map_or(DEFAULT_CHUNK, |n| n.max(1))
 }
 
 /// Execute a lock-free parallel fold over a pre-collected slice of records.
@@ -76,24 +74,50 @@ pub fn parallel_fold<A>(
 where
     A: BatchAccum,
 {
-    let chunk_size = chunk_size_for::<A::Record>();
-    if let Some(tx) = progress_tx {
-        parallel_fold_with_progress::<A>(records, modality, tx, chunk_size)
+    parallel_fold_with(records, modality, progress_tx, 0, A::default)
+}
+
+/// [`parallel_fold`] with a custom accumulator constructor and chunk size.
+///
+/// `init` builds every per-chunk accumulator, which is how run-time settings
+/// (thresholds from the config file) reach `process` and `finalize`.
+/// `chunk_size == 0` selects the automatic L2-sized chunk.
+pub fn parallel_fold_with<A>(
+    records: &[A::Record],
+    modality: &'static str,
+    progress_tx: Option<&Sender<ProgressEvent>>,
+    chunk_size: usize,
+    init: impl Fn() -> A + Sync + Send,
+) -> anyhow::Result<A::Summary>
+where
+    A: BatchAccum,
+{
+    let chunk_size = if chunk_size == 0 {
+        chunk_size_for::<A::Record>()
     } else {
-        parallel_fold_bare::<A>(records, chunk_size)
+        chunk_size
+    };
+    if let Some(tx) = progress_tx {
+        parallel_fold_with_progress::<A>(records, modality, tx, chunk_size, init)
+    } else {
+        parallel_fold_bare::<A>(records, chunk_size, init)
     }
 }
 
 /// Inner fold without any progress reporting — zero branch cost per chunk.
 #[inline]
-fn parallel_fold_bare<A>(records: &[A::Record], chunk_size: usize) -> anyhow::Result<A::Summary>
+fn parallel_fold_bare<A>(
+    records: &[A::Record],
+    chunk_size: usize,
+    init: impl Fn() -> A + Sync + Send,
+) -> anyhow::Result<A::Summary>
 where
     A: BatchAccum,
 {
     let merged: A = records
         .par_chunks(chunk_size)
         .map(|chunk| {
-            let mut acc = A::default();
+            let mut acc = init();
 
             #[cfg(feature = "prefetch")]
             {
@@ -119,7 +143,7 @@ where
 
             acc
         })
-        .reduce(A::default, |mut left, right| {
+        .reduce(&init, |mut left, right| {
             left.merge(right);
             left
         });
@@ -133,6 +157,7 @@ fn parallel_fold_with_progress<A>(
     modality: &'static str,
     tx: &Sender<ProgressEvent>,
     chunk_size: usize,
+    init: impl Fn() -> A + Sync + Send,
 ) -> anyhow::Result<A::Summary>
 where
     A: BatchAccum,
@@ -144,7 +169,7 @@ where
         .par_chunks(chunk_size)
         .enumerate()
         .map(|(chunk_idx, chunk)| {
-            let mut acc = A::default();
+            let mut acc = init();
 
             #[cfg(feature = "prefetch")]
             {
@@ -185,7 +210,7 @@ where
             });
             acc
         })
-        .reduce(A::default, |mut left, right| {
+        .reduce(&init, |mut left, right| {
             left.merge(right);
             left
         });

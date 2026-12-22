@@ -2,33 +2,46 @@ use ahash::AHashMap;
 
 use biomics_core::BatchAccum;
 
-use crate::types::{GeneRecord, GeneStats, TranscriptomicsSummary};
+use crate::types::{GeneRecord, GeneStats, TranscriptomicsOptions, TranscriptomicsSummary};
 
 /// Lock-free accumulator for gene expression statistics.
 ///
-/// During the parallel phase each worker accumulates running sums and
-/// sum-of-squares per gene. `merge` combines maps by addition. `finalize`
-/// derives mean and standard deviation from the combined sums.
-///
-/// `AHashMap` replaces `std::HashMap` for 3-5× faster hash table operations
-/// on short string keys.
+/// Each worker sums the rows of a gene per sample; `finalize` averages repeated
+/// rows and derives the statistics *across samples*.
 pub struct TranscriptomicsAccum {
-    pub gene_sums: AHashMap<String, Vec<f64>>,
-    pub gene_sq_sums: AHashMap<String, Vec<f64>>,
-    pub gene_counts: AHashMap<String, u64>,
-    pub total_genes_seen: u64,
-    pub sample_count: usize,
+    /// Per gene: per-sample sums and the number of rows behind them.
+    genes: AHashMap<String, (Vec<f64>, u64)>,
+    sample_count: usize,
+    expressed_tpm: f64,
+    top_n_expressed: usize,
 }
 
 impl Default for TranscriptomicsAccum {
     #[inline]
     fn default() -> Self {
+        Self::with_options(&TranscriptomicsOptions::default())
+    }
+}
+
+impl TranscriptomicsAccum {
+    pub fn with_options(opts: &TranscriptomicsOptions) -> Self {
         Self {
-            gene_sums: AHashMap::new(),
-            gene_sq_sums: AHashMap::new(),
-            gene_counts: AHashMap::new(),
-            total_genes_seen: 0,
+            genes: AHashMap::new(),
             sample_count: 0,
+            expressed_tpm: opts.expressed_tpm,
+            top_n_expressed: opts.top_n_expressed,
+        }
+    }
+
+    fn add(&mut self, gene: &str, values: &[f64], rows: u64) {
+        self.sample_count = self.sample_count.max(values.len());
+        if let Some((sums, n)) = self.genes.get_mut(gene) {
+            for (s, v) in sums.iter_mut().zip(values) {
+                *s += v;
+            }
+            *n += rows;
+        } else {
+            self.genes.insert(gene.to_string(), (values.to_vec(), rows));
         }
     }
 }
@@ -39,135 +52,88 @@ impl BatchAccum for TranscriptomicsAccum {
 
     #[inline(always)]
     fn process(&mut self, r: &GeneRecord) -> anyhow::Result<()> {
-        self.total_genes_seen += 1;
-
-        if self.sample_count == 0 {
-            self.sample_count = r.samples.len();
-        }
-
-        let sums = self
-            .gene_sums
-            .entry(r.gene_id.clone())
-            .or_insert_with(|| vec![0.0; r.samples.len()]);
-        let sq_sums = self
-            .gene_sq_sums
-            .entry(r.gene_id.clone())
-            .or_insert_with(|| vec![0.0; r.samples.len()]);
-        let count = self.gene_counts.entry(r.gene_id.clone()).or_insert(0);
-
-        for (i, &val) in r.samples.iter().enumerate() {
-            if i < sums.len() {
-                sums[i] += val;
-                sq_sums[i] += val * val;
-            }
-        }
-        *count += 1;
-
+        self.add(&r.gene_id, &r.samples, 1);
         Ok(())
     }
 
-    #[inline(always)]
     fn merge(&mut self, other: Self) {
-        self.total_genes_seen += other.total_genes_seen;
-        if self.sample_count == 0 {
-            self.sample_count = other.sample_count;
-        }
-
-        for (gene, sums) in other.gene_sums {
-            let entry = self
-                .gene_sums
-                .entry(gene.clone())
-                .or_insert_with(|| vec![0.0; sums.len()]);
-            for (i, v) in sums.iter().enumerate() {
-                if i < entry.len() {
-                    entry[i] += v;
-                }
-            }
-        }
-
-        for (gene, sq_sums) in other.gene_sq_sums {
-            let entry = self
-                .gene_sq_sums
-                .entry(gene.clone())
-                .or_insert_with(|| vec![0.0; sq_sums.len()]);
-            for (i, v) in sq_sums.iter().enumerate() {
-                if i < entry.len() {
-                    entry[i] += v;
-                }
-            }
-        }
-
-        for (gene, count) in other.gene_counts {
-            *self.gene_counts.entry(gene).or_insert(0) += count;
+        for (gene, (sums, n)) in other.genes {
+            self.add(&gene, &sums, n);
         }
     }
 
     fn finalize(self) -> anyhow::Result<TranscriptomicsSummary> {
-        let mut gene_stats = AHashMap::with_capacity(self.gene_sums.len());
+        let total_genes = self.genes.len() as u64;
+        let mut gene_stats = std::collections::HashMap::with_capacity(self.genes.len());
         let mut expressed_genes = 0u64;
         let mut low_expression_genes = Vec::new();
-        let mut mean_tpm_by_gene: Vec<(String, f64)> = Vec::with_capacity(self.gene_sums.len());
+        let mut mean_by_gene: Vec<(String, f64)> = Vec::with_capacity(self.genes.len());
 
-        for (gene, sums) in &self.gene_sums {
-            let count = *self.gene_counts.get(gene.as_str()).unwrap_or(&1) as f64;
-            let sq_sums = self.gene_sq_sums.get(gene.as_str());
-
-            let means: Vec<f64> = sums.iter().map(|&s| s / count).collect();
-            let overall_mean = if means.is_empty() {
+        for (gene, (sums, rows)) in self.genes {
+            let values: Vec<f64> = sums.iter().map(|s| s / rows as f64).collect();
+            let n = values.len() as f64;
+            let mean = if values.is_empty() { 0.0 } else { values.iter().sum::<f64>() / n };
+            let std = if values.len() < 2 {
                 0.0
             } else {
-                means.iter().sum::<f64>() / means.len() as f64
+                (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()
             };
+            let max = values.iter().copied().fold(0.0, f64::max);
 
-            let std = if let Some(sq) = sq_sums {
-                let overall_var = sq
-                    .iter()
-                    .zip(sums.iter())
-                    .map(|(&sq_s, &s)| {
-                        let mean_val = s / count;
-                        (sq_s / count - mean_val * mean_val).max(0.0)
-                    })
-                    .sum::<f64>()
-                    / sq.len().max(1) as f64;
-                overall_var.sqrt()
-            } else {
-                0.0
-            };
-
-            let max = means.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-
-            gene_stats.insert(
-                gene.clone(),
-                GeneStats {
-                    mean: overall_mean,
-                    std,
-                    max,
-                },
-            );
-
-            if overall_mean >= 1.0 {
+            if mean >= self.expressed_tpm {
                 expressed_genes += 1;
             } else {
                 low_expression_genes.push(gene.clone());
             }
-
-            mean_tpm_by_gene.push((gene.clone(), overall_mean));
+            gene_stats.insert(gene.clone(), GeneStats { mean, std, max });
+            mean_by_gene.push((gene, mean));
         }
 
-        mean_tpm_by_gene
-            .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let top_100_expressed = mean_tpm_by_gene.into_iter().take(100).collect();
+        // Ties broken by name so that reports are identical between runs.
+        mean_by_gene.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        mean_by_gene.truncate(self.top_n_expressed);
+        low_expression_genes.sort_unstable();
 
         Ok(TranscriptomicsSummary {
-            total_genes: self.gene_sums.len() as u64,
+            total_genes,
             expressed_genes,
             low_expression_genes,
-            gene_stats: gene_stats.into_iter().collect(),
-            top_100_expressed,
-            diff_expr: None,
+            gene_stats,
+            top_100_expressed: mean_by_gene,
             sample_count: self.sample_count,
-            sample_names: Vec::new(),
+            ..TranscriptomicsSummary::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(g: &str, v: &[f64]) -> GeneRecord {
+        GeneRecord { gene_id: g.into(), samples: v.to_vec() }
+    }
+
+    #[test]
+    fn std_is_the_variation_between_samples() {
+        let mut a = TranscriptomicsAccum::default();
+        a.process(&rec("A", &[2.0, 4.0, 6.0])).unwrap();
+        let s = a.finalize().unwrap();
+        assert!((s.gene_stats["A"].std - 2.0).abs() < 1e-12);
+        assert_eq!((s.gene_stats["A"].mean, s.gene_stats["A"].max), (4.0, 6.0));
+    }
+
+    #[test]
+    fn repeated_rows_are_averaged_across_threads() {
+        let mut a = TranscriptomicsAccum::default();
+        let mut b = TranscriptomicsAccum::default();
+        a.process(&rec("A", &[2.0, 4.0])).unwrap();
+        b.process(&rec("A", &[4.0, 8.0])).unwrap();
+        b.process(&rec("B", &[0.0, 0.0])).unwrap();
+        a.merge(b);
+        let s = a.finalize().unwrap();
+        assert_eq!((s.total_genes, s.expressed_genes), (2, 1));
+        assert_eq!(s.gene_stats["A"].mean, 4.5);
+        assert_eq!(s.low_expression_genes, ["B"]);
     }
 }

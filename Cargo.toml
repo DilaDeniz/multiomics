@@ -17,6 +17,7 @@ members = [
 [workspace.package]
 version    = "0.1.0"
 edition    = "2021"
+rust-version = "1.91"
 license    = "Apache-2.0"
 authors    = ["Multiomics Contributors"]
 repository = "https://github.com/diladeniz/multiomics"
@@ -27,31 +28,31 @@ rayon             = "1"
 crossbeam-channel = "0.5"
 serde             = { version = "1", features = ["derive"] }
 serde_json        = "1"
-chrono            = { version = "0.4", features = ["serde"] }
-ndarray           = { version = "0.15", features = ["serde"] }
+jiff              = { version = "0.2", features = ["serde"] }
+ndarray           = { version = "0.17", features = ["serde"] }
 memmap2           = "0.9"
-needletail        = "0.5"
-linfa             = "0.7"
-linfa-reduction   = "0.7"
-ratatui           = "0.26"
-crossterm         = "0.27"
+# gzip is the only container used for FASTQ; bzip2/xz/zstd would pull in extra C libraries.
+needletail        = { version = "0.7", default-features = false, features = ["flate2"] }
+ratatui           = "0.30"
+crossterm         = "0.29"
 clap              = { version = "4", features = ["derive"] }
 log               = "0.4"
 env_logger        = "0.11"
 # Performance: fast hash, fast float parsing, byte-level search, fast allocator
 ahash             = { version = "0.8", features = ["serde"] }
 aho-corasick      = "1"
-fast-float        = "0.2"
+fast-float2       = "0.2"
 memchr            = "2"
 mimalloc          = { version = "0.1", default-features = false }
-criterion         = { version = "0.5", features = ["html_reports"] }
-toml              = "0.8"
-quick-xml         = { version = "0.36", features = ["serialize"] }
-base64            = "0.22"
-flate2            = "1.0"
+criterion         = { version = "0.8", features = ["html_reports"] }
+toml              = "0.9"
+quick-xml         = "0.43"
+base64            = "0.23"
+flate2            = "1"
+noodles-bam       = "0.101"
+noodles-sam       = "0.96"
 itoa              = "1"
 ryu               = "1"
-num_cpus          = "1"
 
 [profile.release]
 lto           = "fat"

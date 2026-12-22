@@ -71,6 +71,7 @@ pub struct ChromCnvStats {
     pub deleted_bp: u64,
     pub amplified_bp: u64,
     pub diploid_bp: u64,
+    /// Mean copy number weighted by segment length.
     pub mean_copy_number: f64,
 }
 
@@ -92,57 +93,90 @@ pub struct CnvSummary {
     pub driver_deletions: Vec<CnvRecord>,
     /// Estimated ploidy (weighted mean CN across all segments).
     pub estimated_ploidy: f64,
-    /// Fraction of the genome altered (deleted + amplified).
+    /// Fraction altered (deleted + amplified) of the genome, or of the listed
+    /// segments when the genome length is unknown.
     pub fraction_genome_altered: f64,
+    /// Genome length used as the denominator, if known.
+    #[serde(default)]
+    pub genome_bp: Option<u64>,
 }
 
-/// Extract CNV records from VCF INFO fields.
+/// Extract a CNV record from a VCF line.
 ///
-/// Handles the following VCF CNV representations:
-/// 1. SVTYPE=CNV/DEL/DUP with CN= INFO field
-/// 2. CNVTYPE= with CN= (Sequenza / PURPLE style)
-/// 3. Standard FORMAT/CN or FORMAT/TCN fields
-/// 4. INFO/CNA with numeric copy number
+/// Copy number is taken from the first source that has it:
+/// 1. INFO `CN`, `CNA` or `TCN`;
+/// 2. FORMAT `CN` or `TCN` of the first sample (GATK gCNV, PURPLE, FACETS);
+/// 3. a log2 ratio in INFO `LOG2`, `RATIO` or `FOLD_CHANGE_LOG` (CNVkit);
+/// 4. `SVTYPE` together with the genotype: a homozygous `DEL` is 0 copies,
+///    a heterozygous one 1, and `DUP` 3 or 4.
 pub fn parse_cnv_from_vcf_line(line: &[u8]) -> Option<CnvRecord> {
     let mut fields = TabFields::new(line);
 
     let chrom_b = fields.next()?;
-    let start = parse_f32(fields.next()?)? as u64;
+    // POS must not go through f32: it only holds integers exactly up to 2^24.
+    let start = parse_u64(fields.next()?)?;
     let _ = fields.next()?; // ID
     let _ = fields.next()?; // REF
-    let _ = fields.next()?; // ALT
+    let alt = fields.next()?;
     let _ = fields.next()?; // QUAL
     let _ = fields.next()?; // FILTER
     let info = fields.next().unwrap_or(b".");
+    let format = fields.next().unwrap_or(b"");
+    let sample = fields.next().unwrap_or(b"");
+    let format_value = |key: &[u8]| -> Option<&[u8]> {
+        let i = format.split(|&b| b == b':').position(|k| k == key)?;
+        sample.split(|&b| b == b':').nth(i)
+    };
 
-    let svtype = info_value_bytes(info, b"SVTYPE");
-
+    let svtype = info_value_bytes(info, b"SVTYPE")
+        .or_else(|| info_value_bytes(info, b"CNVTYPE"))
+        .or_else(|| alt.strip_prefix(b"<").and_then(|a| a.strip_suffix(b">")))
+        .map(|sv| sv.split(|&b| b == b':').next().unwrap_or(sv));
     let has_cnv_svtype =
         svtype.is_some_and(|sv| matches!(sv, b"CNV" | b"DEL" | b"DUP" | b"GAIN" | b"LOSS"));
 
-    let cn_opt = info_value_bytes(info, b"CN")
-        .or_else(|| info_value_bytes(info, b"CNA"))
-        .or_else(|| info_value_bytes(info, b"TCN"))
+    let log2_ratio = info_value_bytes(info, b"LOG2")
+        .or_else(|| info_value_bytes(info, b"RATIO"))
+        .or_else(|| info_value_bytes(info, b"FOLD_CHANGE_LOG"))
         .and_then(parse_f32);
+
+    let cn_opt = [&b"CN"[..], b"CNA", b"TCN"]
+        .iter()
+        .find_map(|k| info_value_bytes(info, k).and_then(parse_f32))
+        .or_else(|| {
+            [&b"CN"[..], b"TCN"].iter().find_map(|k| format_value(k).and_then(parse_f32))
+        })
+        .filter(|cn| cn.is_finite() && *cn >= 0.0);
 
     if cn_opt.is_none() && !has_cnv_svtype {
         return None;
     }
 
-    let inferred_cn = match svtype {
-        Some(b"DUP") | Some(b"GAIN") => 3.0_f32,
-        Some(b"DEL") | Some(b"LOSS") => 1.0,
-        _ => 2.0,
-    };
-    let copy_number = cn_opt.unwrap_or(inferred_cn);
+    let copy_number = cn_opt
+        .or_else(|| log2_ratio.map(|l| 2.0 * l.exp2()))
+        .unwrap_or_else(|| {
+            // Copies of the ALT allele; an absent genotype means one.
+            let alt_copies = format_value(b"GT")
+                .map(|gt| {
+                    gt.split(|b| matches!(b, b'/' | b'|'))
+                        .filter(|a| !matches!(*a, b"0" | b"."))
+                        .count() as f32
+                })
+                .unwrap_or(1.0);
+            match svtype {
+                Some(b"DUP") | Some(b"GAIN") => 2.0 + alt_copies,
+                Some(b"DEL") | Some(b"LOSS") => (2.0 - alt_copies).max(0.0),
+                _ => 2.0,
+            }
+        });
 
     let end = info_value_bytes(info, b"END")
         .and_then(parse_u64)
+        .or_else(|| {
+            let len = info_value_bytes(info, b"SVLEN")?;
+            parse_u64(len.strip_prefix(b"-").unwrap_or(len)).map(|l| start + l)
+        })
         .unwrap_or(start + 1);
-
-    let log2_ratio = info_value_bytes(info, b"LOG2")
-        .or_else(|| info_value_bytes(info, b"RATIO"))
-        .and_then(parse_f32);
 
     let gene = info_value_bytes(info, b"GENE")
         .or_else(|| info_value_bytes(info, b"Gene"))
@@ -161,21 +195,37 @@ pub fn parse_cnv_from_vcf_line(line: &[u8]) -> Option<CnvRecord> {
     })
 }
 
+/// Length of the assembled chromosomes (1–22, X, Y) in the `##contig` header.
+///
+/// `None` when the header does not give lengths.
+pub fn genome_size_from_header(path: &std::path::Path) -> anyhow::Result<Option<u64>> {
+    let head = biomics_core::read_head(path, 4 << 20)?;
+    Ok(genome_size(&head))
+}
+
+fn genome_size(head: &[u8]) -> Option<u64> {
+    let total: u64 = ByteLines::new(head)
+        .take_while(|l| l.starts_with(b"#"))
+        .filter_map(|l| {
+            let body = l.strip_prefix(b"##contig=<")?;
+            let body = body.strip_suffix(b">").unwrap_or(body);
+            let get = |key: &[u8]| body.split(|&b| b == b',').find_map(|kv| kv.strip_prefix(key));
+            let id = std::str::from_utf8(get(b"ID=")?).ok()?;
+            let id = biomics_core::normalize_chrom(id);
+            let main = matches!(id, "X" | "Y")
+                || id.parse::<u8>().is_ok_and(|n| (1..=22).contains(&n));
+            if main { get(b"length=").and_then(parse_u64) } else { None }
+        })
+        .sum();
+    (total > 0).then_some(total)
+}
+
 /// Parse all CNV records from a VCF file, ignoring non-CNV lines.
 pub fn parse_cnv_vcf(path: &std::path::Path) -> anyhow::Result<Vec<CnvRecord>> {
-    use anyhow::Context;
-    use memmap2::Mmap;
-
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Cannot open CNV VCF '{}'", path.display()))?;
-    let mmap = unsafe { Mmap::map(&file) }
-        .with_context(|| format!("Cannot mmap CNV VCF '{}'", path.display()))?;
-    let _ = mmap.advise(memmap2::Advice::Sequential);
-
-    let data = mmap.as_ref();
+    let data = biomics_core::open_input(path)?;
     let mut records = Vec::with_capacity(data.len() / 300);
 
-    for line in ByteLines::new(data) {
+    for line in ByteLines::new(&data) {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
@@ -193,7 +243,12 @@ pub fn parse_cnv_vcf(path: &std::path::Path) -> anyhow::Result<Vec<CnvRecord>> {
 }
 
 /// Compute a `CnvSummary` from a slice of `CnvRecord`s.
-pub fn summarize_cnv(records: &[CnvRecord]) -> CnvSummary {
+///
+/// Many callers list only the altered segments. Give `genome_bp` (see
+/// [`genome_size_from_header`]) so that the rest of the genome counts as
+/// diploid; without it, ploidy and altered fraction refer to the listed
+/// segments only.
+pub fn summarize_cnv(records: &[CnvRecord], genome_bp: Option<u64>) -> CnvSummary {
     let mut summary = CnvSummary::default();
     let mut total_bp = 0u64;
     let mut weighted_cn_sum = 0.0f64;
@@ -208,7 +263,7 @@ pub fn summarize_cnv(records: &[CnvRecord]) -> CnvSummary {
 
         let stats = per_chrom.entry(rec.chrom.clone()).or_default();
         stats.total_segments += 1;
-        stats.mean_copy_number += rec.copy_number as f64;
+        stats.mean_copy_number += rec.copy_number as f64 * bp as f64;
 
         match rec.class {
             CnvClass::HomozygousDeletion => {
@@ -246,9 +301,15 @@ pub fn summarize_cnv(records: &[CnvRecord]) -> CnvSummary {
 
     // Finalize per-chrom means
     for stats in per_chrom.values_mut() {
-        if stats.total_segments > 0 {
-            stats.mean_copy_number /= stats.total_segments as f64;
-        }
+        let bp = stats.deleted_bp + stats.amplified_bp + stats.diploid_bp;
+        stats.mean_copy_number = if bp > 0 { stats.mean_copy_number / bp as f64 } else { 2.0 };
+    }
+
+    // Genome not covered by any segment is diploid.
+    if let Some(genome) = genome_bp {
+        weighted_cn_sum += 2.0 * genome.saturating_sub(total_bp) as f64;
+        total_bp = total_bp.max(genome);
+        summary.genome_bp = Some(genome);
     }
 
     summary.per_chrom = per_chrom;
@@ -264,7 +325,7 @@ pub fn summarize_cnv(records: &[CnvRecord]) -> CnvSummary {
     };
 
     // Keep top driver events
-    summary.driver_amplifications.sort_unstable_by(|a, b| {
+    summary.driver_amplifications.sort_by(|a, b| {
         b.copy_number
             .partial_cmp(&a.copy_number)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -273,4 +334,65 @@ pub fn summarize_cnv(records: &[CnvRecord]) -> CnvSummary {
     summary.driver_deletions.truncate(50);
 
     summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> CnvRecord {
+        parse_cnv_from_vcf_line(line.as_bytes()).expect("CNV record")
+    }
+
+    #[test]
+    fn positions_above_16_million_are_exact() {
+        let r = parse("1\t123456789\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=123456999;CN=1");
+        assert_eq!((r.start, r.end, r.length()), (123_456_789, 123_456_999, 210));
+    }
+
+    #[test]
+    fn copy_number_comes_from_the_format_column() {
+        let r = parse("1\t100\t.\tN\t<CNV>\t.\tPASS\tEND=200\tGT:CN:NP\t1:6:12");
+        assert_eq!(r.class, CnvClass::HighAmplification);
+        let r = parse("1\t100\t.\tN\t.\t.\tPASS\tEND=200\tTCN\t2");
+        assert_eq!(r.class, CnvClass::Diploid);
+    }
+
+    #[test]
+    fn genotype_and_log2_fill_in_a_missing_copy_number() {
+        let hom = parse("1\t100\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;SVLEN=-50\tGT\t1/1");
+        assert_eq!((hom.copy_number, hom.end), (0.0, 150));
+        let het = parse("1\t100\t.\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=150\tGT\t0/1");
+        assert_eq!(het.copy_number, 1.0);
+        let dup = parse("1\t100\t.\tN\t<DUP:TANDEM>\t.\tPASS\tEND=150\tGT\t1/1");
+        assert_eq!(dup.copy_number, 4.0);
+        let kit = parse("1\t100\t.\tN\t<DUP>\t.\t.\tSVTYPE=DUP;END=150;FOLD_CHANGE_LOG=2\tGT\t0/1");
+        assert_eq!(kit.copy_number, 8.0);
+    }
+
+    #[test]
+    fn small_variants_are_not_copy_number_calls() {
+        assert!(parse_cnv_from_vcf_line(b"1\t100\t.\tA\tT\t50\tPASS\tAF=0.5\tGT\t0/1").is_none());
+    }
+
+    #[test]
+    fn unlisted_genome_counts_as_diploid() {
+        let head = b"##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n##contig=<ID=chrUn_1,length=9000>\n#CHROM\n";
+        assert_eq!(genome_size(head), Some(1000));
+        let r = [parse("chr1\t100\t.\tN\t<DEL>\t.\tPASS\tEND=200;CN=1")];
+        let s = summarize_cnv(&r, Some(1000));
+        assert!((s.fraction_genome_altered - 0.1).abs() < 1e-9);
+        assert!((s.estimated_ploidy - 1.9).abs() < 1e-9);
+        // Without a genome length only the listed segment counts.
+        assert_eq!(summarize_cnv(&r, None).fraction_genome_altered, 1.0);
+    }
+
+    #[test]
+    fn chromosome_mean_is_weighted_by_length() {
+        let r = [
+            parse("1\t0\t.\tN\t<CNV>\t.\t.\tEND=900;CN=2"),
+            parse("1\t900\t.\tN\t<CNV>\t.\t.\tEND=1000;CN=12"),
+        ];
+        assert!((summarize_cnv(&r, None).per_chrom["1"].mean_copy_number - 3.0).abs() < 1e-9);
+    }
 }

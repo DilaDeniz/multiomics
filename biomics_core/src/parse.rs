@@ -125,7 +125,7 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
         if d > 9 {
             return None;
         }
-        n = n.wrapping_mul(10).wrapping_add(d as u64);
+        n = n.checked_mul(10)?.checked_add(d as u64)?;
     }
     Some(n)
 }
@@ -136,13 +136,13 @@ pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
 /// strings like TPM values or quality scores.
 #[inline]
 pub fn parse_f64(bytes: &[u8]) -> Option<f64> {
-    fast_float::parse(bytes).ok()
+    fast_float2::parse(bytes).ok()
 }
 
 /// Parse a `f32` from bytes via `fast-float`.
 #[inline]
 pub fn parse_f32(bytes: &[u8]) -> Option<f32> {
-    fast_float::parse(bytes).ok()
+    fast_float2::parse(bytes).ok()
 }
 
 /// Find the n-th `|`-delimited field (0-indexed) in a byte slice.
@@ -284,6 +284,8 @@ mod tests {
         assert_eq!(parse_u64(b"0"), Some(0));
         assert_eq!(parse_u64(b"abc"), None);
         assert_eq!(parse_u64(b""), None);
+        assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_u64(b"18446744073709551616"), None); // overflow, not wrap-around
     }
 
     #[test]

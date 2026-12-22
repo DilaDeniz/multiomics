@@ -2,9 +2,11 @@ use serde::{Deserialize, Serialize};
 
 use epigenomics_core::EpigenomicsSummary;
 use genomics_core::GenomicsSummary;
-use transcriptomics_core::TranscriptomicsSummary;
+use transcriptomics_core::{significant_de, TranscriptomicsSummary};
 
+use crate::correlation::ModalityCorrelation;
 use crate::pathway::EnrichmentResult;
+use crate::{IntegrationOptions, Modalities};
 
 /// Severity level of a discovered insight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +63,7 @@ pub struct Insight {
 }
 
 impl Insight {
-    fn info(modality: InsightModality, message: impl Into<String>) -> Self {
+    pub(crate) fn info(modality: InsightModality, message: impl Into<String>) -> Self {
         Self {
             level: InsightLevel::Info,
             modality,
@@ -69,7 +71,7 @@ impl Insight {
         }
     }
 
-    fn warn(modality: InsightModality, message: impl Into<String>) -> Self {
+    pub(crate) fn warn(modality: InsightModality, message: impl Into<String>) -> Self {
         Self {
             level: InsightLevel::Warning,
             modality,
@@ -77,7 +79,7 @@ impl Insight {
         }
     }
 
-    fn crit(modality: InsightModality, message: impl Into<String>) -> Self {
+    pub(crate) fn crit(modality: InsightModality, message: impl Into<String>) -> Self {
         Self {
             level: InsightLevel::Critical,
             modality,
@@ -88,65 +90,62 @@ impl Insight {
 
 /// Derive plain-English biological insights from the combined analysis results.
 ///
-/// Rules are evaluated in priority order; each rule produces at most one insight.
+/// Modalities that were not supplied produce no findings.
 pub fn derive_insights(
-    genomics: &GenomicsSummary,
-    transcr: &TranscriptomicsSummary,
-    epigen: &EpigenomicsSummary,
-    corr: &[[f64; 3]; 3],
+    m: &Modalities,
+    opts: &IntegrationOptions,
+    correlations: &[ModalityCorrelation],
     enrichment: &[EnrichmentResult],
 ) -> Vec<Insight> {
     let mut insights = Vec::new();
 
-    // --- Genomics rules ---
-    check_titv_ratio(genomics, &mut insights);
-    check_variant_load(genomics, &mut insights);
-    check_high_impact_genes(genomics, &mut insights);
-    check_indel_burden(genomics, &mut insights);
+    if let Some(genomics) = m.genomics {
+        check_titv_ratio(genomics, opts, &mut insights);
+        check_variant_load(genomics, &mut insights);
+        check_high_impact_genes(genomics, &mut insights);
+        check_indel_burden(genomics, &mut insights);
+    }
+    if let Some(transcr) = m.transcriptomics {
+        check_expression_breadth(transcr, &mut insights);
+        check_differential_expression(transcr, opts, &mut insights);
+        check_gene_identifiers(transcr, &mut insights);
+    }
+    if let Some(epigen) = m.epigenomics {
+        check_global_methylation(epigen, opts, &mut insights);
+        check_cpg_islands(epigen, &mut insights);
+        check_extreme_methylation(epigen, opts, &mut insights);
+    }
 
-    // --- Transcriptomics rules ---
-    check_expression_breadth(transcr, &mut insights);
-    check_differential_expression(transcr, &mut insights);
-    check_low_expression(transcr, &mut insights);
-
-    // --- Epigenomics rules ---
-    check_global_methylation(epigen, &mut insights);
-    check_cpg_islands(epigen, &mut insights);
-    check_extreme_methylation(epigen, &mut insights);
-
-    // --- Integration rules ---
-    check_cross_modality_correlation(corr, &mut insights);
+    check_cross_modality_correlation(correlations, opts, &mut insights);
     check_pathway_enrichment(enrichment, &mut insights);
-    check_silencing_signature(genomics, transcr, epigen, &mut insights);
-
+    if let (Some(genomics), Some(transcr)) = (m.genomics, m.transcriptomics) {
+        check_silencing_signature(genomics, transcr, m.epigenomics, &mut insights);
+    }
     insights
 }
 
-fn check_titv_ratio(g: &GenomicsSummary, out: &mut Vec<Insight>) {
-    if g.titv_ratio > 0.0 && g.titv_ratio < 1.5 {
+fn check_titv_ratio(g: &GenomicsSummary, opts: &IntegrationOptions, out: &mut Vec<Insight>) {
+    // The ratio of a handful of SNVs is noise.
+    if g.snp_count < 100 || g.titv_ratio <= 0.0 {
+        return;
+    }
+    let r = g.titv_ratio;
+    if r < opts.titv_warn_below {
         out.push(Insight::warn(
             InsightModality::Genomics,
             format!(
-                "Ti/Tv ratio of {:.2} is below the expected 2.0–2.1 for whole-genome sequencing. \
-                 Possible sequencing artifact, FFPE damage, or enrichment bias.",
-                g.titv_ratio
+                "Ti/Tv ratio of {r:.2} is below {:.1}; about 2.0–2.1 is expected for whole genomes \
+                 and 2.8–3.0 for exomes. Possible sequencing artifact, FFPE damage, or enrichment bias.",
+                opts.titv_warn_below
             ),
         ));
-    } else if g.titv_ratio >= 2.0 && g.titv_ratio <= 2.2 {
-        out.push(Insight::info(
-            InsightModality::Genomics,
-            format!(
-                "Ti/Tv ratio of {:.2} is within the expected range for whole-genome sequencing.",
-                g.titv_ratio
-            ),
-        ));
-    } else if g.titv_ratio > 2.5 {
+    } else if r > opts.titv_warn_above {
         out.push(Insight::warn(
             InsightModality::Genomics,
             format!(
-                "Ti/Tv ratio of {:.2} is elevated. This may indicate hypermutation or a \
+                "Ti/Tv ratio of {r:.2} is above {:.1}. This may indicate hypermutation or a \
                  CpG-driven mutational signature.",
-                g.titv_ratio
+                opts.titv_warn_above
             ),
         ));
     }
@@ -156,8 +155,12 @@ fn check_variant_load(g: &GenomicsSummary, out: &mut Vec<Insight>) {
     if g.total_variants == 0 {
         out.push(Insight::warn(
             InsightModality::Genomics,
-            "No variants detected. Check that the VCF file is correctly formatted and non-empty."
-                .to_string(),
+            if g.n_filtered > 0 {
+                format!("No variant passed FILTER ({} records were excluded).", g.n_filtered)
+            } else {
+                "No variants detected. Check that the VCF file is correctly formatted and non-empty."
+                    .to_string()
+            },
         ));
     } else if g.total_variants > 5_000_000 {
         out.push(Insight::warn(
@@ -179,39 +182,52 @@ fn check_variant_load(g: &GenomicsSummary, out: &mut Vec<Insight>) {
 }
 
 fn check_high_impact_genes(g: &GenomicsSummary, out: &mut Vec<Insight>) {
-    let n = g.high_impact.len();
-    if n == 0 {
+    const DRIVERS: [&str; 10] =
+        ["TP53", "KRAS", "BRCA1", "BRCA2", "APC", "PTEN", "RB1", "VHL", "MLH1", "MSH2"];
+    if g.high_impact.is_empty() {
         return;
     }
 
-    // Check for known tumor suppressor / oncogene hits
-    let flagged: Vec<&str> = [
-        "TP53", "KRAS", "BRCA1", "BRCA2", "APC", "PTEN", "RB1", "VHL", "MLH1", "MSH2",
-    ]
-    .iter()
-    .filter(|&&gene| g.high_impact_genes.iter().any(|g| g == gene))
-    .copied()
-    .collect();
+    // Only annotated VCFs say whether a variant changes the protein.
+    let altered: Vec<&str> = DRIVERS
+        .into_iter()
+        .filter(|d| g.high_impact.iter().any(|v| v.impact.is_some() && v.gene.as_deref() == Some(*d)))
+        .collect();
+    let unknown: Vec<&str> = DRIVERS
+        .into_iter()
+        .filter(|d| !altered.contains(d) && g.high_impact_genes.iter().any(|x| x == d))
+        .collect();
 
-    if !flagged.is_empty() {
+    if !altered.is_empty() {
         out.push(Insight::crit(
             InsightModality::Genomics,
             format!(
-                "High-impact variants detected in cancer driver genes: {}. \
-                 These may be pathogenic. Manual review recommended.",
-                flagged.join(", ")
+                "Protein-altering variants in cancer driver genes: {}. These may be pathogenic. \
+                 Manual review recommended.",
+                altered.join(", ")
             ),
         ));
-    } else {
+    }
+    if !unknown.is_empty() {
+        out.push(Insight::warn(
+            InsightModality::Genomics,
+            format!(
+                "High-confidence variants in cancer driver genes: {}. Their effect is not annotated; \
+                 run VEP or SnpEff to tell benign from damaging changes.",
+                unknown.join(", ")
+            ),
+        ));
+    }
+    if altered.is_empty() && unknown.is_empty() {
         out.push(Insight::info(
             InsightModality::Genomics,
-            format!("{} high-quality variants (QUAL > 30) identified.", n),
+            format!("{} high-impact variants identified.", g.n_high_impact.max(g.high_impact.len() as u64)),
         ));
     }
 }
 
 fn check_indel_burden(g: &GenomicsSummary, out: &mut Vec<Insight>) {
-    if g.snp_count > 0 {
+    if g.snp_count + g.indel_count >= 100 {
         let indel_frac = g.indel_count as f64 / (g.snp_count + g.indel_count) as f64;
         if indel_frac > 0.3 {
             out.push(Insight::warn(
@@ -255,88 +271,110 @@ fn check_expression_breadth(t: &TranscriptomicsSummary, out: &mut Vec<Insight>) 
     }
 }
 
-fn check_differential_expression(t: &TranscriptomicsSummary, out: &mut Vec<Insight>) {
-    if let Some(ref de) = t.diff_expr {
-        // Use padj < 0.05 & |log2FC| >= 1 when statistical testing was possible;
-        // fall back to |log2FC| >= 2 threshold for n < 4 sample data.
-        let has_padj = de.iter().any(|r| !r.padj.is_nan());
-        let sig = if has_padj {
-            de.iter()
-                .filter(|r| !r.padj.is_nan() && r.padj < 0.05 && r.log2_fold_change.abs() >= 1.0)
-                .count()
-        } else {
-            de.iter()
-                .filter(|r| r.log2_fold_change.abs() >= 2.0)
-                .count()
-        };
-
-        let criterion = if has_padj {
-            "padj < 0.05 AND |log₂FC| ≥ 1"
-        } else {
-            "|log₂FC| ≥ 2"
-        };
-
-        if sig > 500 {
-            out.push(Insight::crit(
-                InsightModality::Transcriptomics,
-                format!(
-                    "{} genes pass the DE threshold ({}) — large-scale transcriptional \
-                     reprogramming detected.",
-                    sig, criterion
-                ),
-            ));
-        } else if sig > 0 {
-            out.push(Insight::info(
-                InsightModality::Transcriptomics,
-                format!(
-                    "{} statistically significant DE genes ({}) identified.",
-                    sig, criterion
-                ),
-            ));
-        }
+fn check_differential_expression(
+    t: &TranscriptomicsSummary,
+    opts: &IntegrationOptions,
+    out: &mut Vec<Insight>,
+) {
+    let Some(de) = &t.diff_expr else { return };
+    let sig = significant_de(de, &opts.de).len();
+    if sig == 0 {
+        return;
     }
-}
-
-fn check_low_expression(t: &TranscriptomicsSummary, out: &mut Vec<Insight>) {
-    let n = t.low_expression_genes.len();
-    if n > 10_000 {
+    if !de.iter().any(|r| !r.padj.is_nan()) {
         out.push(Insight::info(
             InsightModality::Transcriptomics,
             format!(
-                "{} genes below TPM < 1 threshold (low/absent expression).",
-                n
+                "{sig} genes change by |log₂FC| ≥ {}, but without replicates no significance can \
+                 be assigned.",
+                opts.de.log2fc
             ),
+        ));
+        return;
+    }
+    let criterion = format!("padj < {} and |log₂FC| ≥ {}", opts.de.padj, opts.de.log2fc);
+    if sig > 500 {
+        out.push(Insight::crit(
+            InsightModality::Transcriptomics,
+            format!(
+                "{sig} genes are differentially expressed ({criterion}) — large-scale \
+                 transcriptional reprogramming."
+            ),
+        ));
+    } else {
+        out.push(Insight::info(
+            InsightModality::Transcriptomics,
+            format!("{sig} genes are differentially expressed ({criterion})."),
         ));
     }
 }
 
-fn check_global_methylation(e: &EpigenomicsSummary, out: &mut Vec<Insight>) {
+/// Pathways and the variant annotation use gene symbols, not Ensembl ids.
+fn check_gene_identifiers(t: &TranscriptomicsSummary, out: &mut Vec<Insight>) {
+    let ensembl = t.gene_stats.keys().filter(|g| g.starts_with("ENS")).count();
+    if ensembl * 2 > t.gene_stats.len() {
+        out.push(Insight::warn(
+            InsightModality::Transcriptomics,
+            "Gene ids are Ensembl accessions. Pathway analysis and gene-level integration need gene \
+             symbols; convert the first column to benefit from them.",
+        ));
+    }
+}
+
+fn check_global_methylation(
+    e: &EpigenomicsSummary,
+    opts: &IntegrationOptions,
+    out: &mut Vec<Insight>,
+) {
+    if e.total_sites == 0 {
+        out.push(Insight::warn(
+            InsightModality::Epigenomics,
+            "No methylation sites found in the epigenomics file.",
+        ));
+        return;
+    }
     let pct = e.global_methylation_pct;
-    if pct < 40.0 && e.total_sites > 0 {
+    // Arrays, RRBS and panels cover mostly unmethylated CpG islands, so the
+    // cut-offs for whole-genome data do not apply to them.
+    if e.total_sites >= 5_000_000 && pct < opts.global_meth_crit_below {
         out.push(Insight::crit(
             InsightModality::Epigenomics,
             format!(
-                "Global methylation of {:.1}% is severely hypomethylated. Values < 40% are \
-                 associated with chromosomal instability and loss of imprinting.",
-                pct
+                "Global methylation of {pct:.1}% is severely reduced (below {}%), as seen with \
+                 chromosomal instability and loss of imprinting.",
+                opts.global_meth_crit_below
             ),
         ));
-    } else if pct > 90.0 && e.total_sites > 0 {
+    } else if e.total_sites >= 5_000_000 && pct < opts.global_meth_warn_below {
         out.push(Insight::warn(
             InsightModality::Epigenomics,
             format!(
-                "Global methylation of {:.1}% is unusually high. Possible technical artifact \
-                 or hypermethylation phenotype (CIMP).",
-                pct
+                "Global methylation of {pct:.1}% is below the {}% expected for whole-genome data.",
+                opts.global_meth_warn_below
             ),
         ));
-    } else if e.total_sites > 0 {
-        out.push(Insight::info(
+    } else if pct < opts.global_meth_crit_below {
+        out.push(Insight::warn(
             InsightModality::Epigenomics,
             format!(
-                "Global methylation: {:.1}% across {} CpG sites.",
-                pct, e.total_sites
+                "Mean methylation of {pct:.1}% across {} sites is low. Arrays, RRBS and panels are \
+                 enriched for unmethylated CpG islands; in whole-genome data this would mean global \
+                 hypomethylation.",
+                e.total_sites
             ),
+        ));
+    } else if pct > 90.0 {
+        out.push(Insight::warn(
+            InsightModality::Epigenomics,
+            format!(
+                "Global methylation of {pct:.1}% is unusually high. Possible incomplete bisulfite \
+                 conversion or other technical artifact."
+            ),
+        ));
+    } else {
+        out.push(Insight::info(
+            InsightModality::Epigenomics,
+            format!("Global methylation: {pct:.1}% across {} CpG sites.", e.total_sites),
         ));
     }
 }
@@ -369,81 +407,63 @@ fn check_cpg_islands(e: &EpigenomicsSummary, out: &mut Vec<Insight>) {
     }
 }
 
-fn check_extreme_methylation(e: &EpigenomicsSummary, out: &mut Vec<Insight>) {
+fn check_extreme_methylation(
+    e: &EpigenomicsSummary,
+    opts: &IntegrationOptions,
+    out: &mut Vec<Insight>,
+) {
     let hyper = e.hypermethylated.len();
     let hypo = e.hypomethylated.len();
     if hyper > 0 || hypo > 0 {
         out.push(Insight::info(
             InsightModality::Epigenomics,
             format!(
-                "{} hypermethylated regions (>80%) and {} hypomethylated regions (<20%) detected.",
-                hyper, hypo
+                "{hyper} hypermethylated regions (>{}%) and {hypo} hypomethylated regions (<{}%) detected.",
+                opts.hypermeth_threshold, opts.hypometh_threshold
             ),
         ));
     }
 }
 
-fn check_cross_modality_correlation(corr: &[[f64; 3]; 3], out: &mut Vec<Insight>) {
-    let geno_epi = corr[0][2].abs();
-    let geno_trans = corr[0][1].abs();
-    let trans_epi = corr[1][2].abs();
-
-    if geno_epi > 0.7 {
+fn check_cross_modality_correlation(
+    correlations: &[ModalityCorrelation],
+    opts: &IntegrationOptions,
+    out: &mut Vec<Insight>,
+) {
+    for c in correlations {
+        if c.rho.abs() < opts.correlation_insight_threshold || c.p_value >= 0.05 {
+            continue;
+        }
+        let meaning = match (c.modality_a.as_str(), c.modality_b.as_str()) {
+            ("transcriptomics", "epigenomics") if c.rho < 0.0 => {
+                " Highly methylated genes are expressed less, as expected from promoter methylation."
+            }
+            ("transcriptomics", "epigenomics") => {
+                " Highly methylated genes are expressed more, as expected from gene-body methylation."
+            }
+            _ => " Variant counts grow with gene length, which may explain part of this.",
+        };
         out.push(Insight::info(
             InsightModality::Integration,
             format!(
-                "Strong genomics–epigenomics correlation (r = {:.2}) suggests that variant \
-                 burden is co-localised with methylation changes — possible variant-driven \
-                 epigenetic remodelling.",
-                corr[0][2]
-            ),
-        ));
-    }
-
-    if geno_trans > 0.7 {
-        out.push(Insight::info(
-            InsightModality::Integration,
-            format!(
-                "Strong genomics–transcriptomics correlation (r = {:.2}) indicates that \
-                 chromosomal variant density is associated with altered gene expression.",
-                corr[0][1]
-            ),
-        ));
-    }
-
-    if trans_epi > 0.7 {
-        out.push(Insight::warn(
-            InsightModality::Integration,
-            format!(
-                "Strong transcriptomics–epigenomics correlation (r = {:.2}) is consistent \
-                 with epigenetic silencing of transcription.",
-                corr[1][2]
+                "Strong {}–{} correlation across {} genes ({}: ρ = {:.2}, p = {:.1e}).{meaning}",
+                c.modality_a, c.modality_b, c.n_genes, c.measure, c.rho, c.p_value
             ),
         ));
     }
 }
 
 fn check_pathway_enrichment(enrichment: &[EnrichmentResult], out: &mut Vec<Insight>) {
-    if let Some(top) = enrichment.first() {
-        let stat_str = if !top.padj.is_nan() {
-            format!("padj = {:.2e}", top.padj)
-        } else {
-            format!("score = {:.3}", top.score)
-        };
-        let level = if !top.padj.is_nan() && top.padj < 0.05 {
-            InsightLevel::Warning
-        } else {
-            InsightLevel::Info
-        };
-        out.push(Insight {
-            level,
-            modality: InsightModality::Integration,
-            message: format!(
-                "Top enriched pathway: '{}' ({}, {} / {} pathway genes in query). \
-                 This pathway may be functionally altered across modalities.",
-                top.pathway_name, stat_str, top.overlap, top.pathway_size
+    // An overlap that is not significant is not a finding.
+    if let Some(top) = enrichment.first().filter(|t| t.padj < 0.05) {
+        out.push(Insight::warn(
+            InsightModality::Integration,
+            format!(
+                "Top enriched pathway: '{}' (padj = {:.2e}, {} of {} pathway genes carry a variant \
+                 or are differentially expressed).",
+                top.pathway_name, top.padj, top.overlap, top.pathway_size
             ),
-        });
+        ));
 
         // Count significantly enriched pathways
         let n_sig = enrichment
@@ -466,50 +486,104 @@ fn check_pathway_enrichment(enrichment: &[EnrichmentResult], out: &mut Vec<Insig
 fn check_silencing_signature(
     genomics: &GenomicsSummary,
     transcr: &TranscriptomicsSummary,
-    epigen: &EpigenomicsSummary,
+    epigen: Option<&EpigenomicsSummary>,
     out: &mut Vec<Insight>,
 ) {
-    // Look for genes that appear mutated (high-impact) AND are low-expressed
-    let mutated_genes: std::collections::HashSet<&str> = genomics
-        .high_impact_genes
+    let low: std::collections::HashSet<&str> =
+        transcr.low_expression_genes.iter().map(String::as_str).collect();
+    let mut silenced: Vec<&str> =
+        genomics.high_impact_genes.iter().map(String::as_str).filter(|g| low.contains(g)).collect();
+    if silenced.is_empty() {
+        return;
+    }
+    silenced.sort_unstable();
+    let methylated: Vec<&str> = silenced
         .iter()
-        .map(|g| g.as_str())
-        .collect();
-
-    let low_expr_genes: std::collections::HashSet<&str> = transcr
-        .low_expression_genes
-        .iter()
-        .map(|g| g.as_str())
-        .collect();
-
-    let silenced: Vec<&str> = mutated_genes
-        .intersection(&low_expr_genes)
         .copied()
+        .filter(|g| epigen.and_then(|e| e.gene_methylation.get(*g)).is_some_and(|m| *m > 70.0))
         .collect();
 
-    if !silenced.is_empty() {
-        let examples: Vec<&str> = silenced.iter().take(3).copied().collect();
-        let has_hyper = !epigen.hypermethylated.is_empty();
-        if has_hyper {
-            out.push(Insight::crit(
-                InsightModality::Integration,
-                format!(
-                    "Multi-omic silencing signature detected: gene(s) {} are mutated \
-                     (genomics), underexpressed (transcriptomics), AND the sample shows \
-                     widespread hypermethylation (epigenomics). This pattern is consistent \
-                     with epigenetic silencing of tumour suppressors.",
-                    examples.join(", ")
-                ),
-            ));
-        } else {
-            out.push(Insight::warn(
-                InsightModality::Integration,
-                format!(
-                    "Gene(s) {} are mutated (genomics) AND underexpressed (transcriptomics). \
-                     Consider epigenetic analysis to determine whether silencing is involved.",
-                    examples.join(", ")
-                ),
-            ));
+    if !methylated.is_empty() {
+        out.push(Insight::crit(
+            InsightModality::Integration,
+            format!(
+                "Multi-omic silencing signature: {} carry a high-impact variant, are not expressed \
+                 and are heavily methylated — consistent with two-hit inactivation.",
+                examples(&methylated)
+            ),
+        ));
+    } else {
+        out.push(Insight::warn(
+            InsightModality::Integration,
+            format!(
+                "{} carry a high-impact variant and are not expressed. The variant may cause the \
+                 loss, or the gene is simply inactive in this tissue.",
+                examples(&silenced)
+            ),
+        ));
+    }
+}
+
+/// "A, B, C and 4 more"
+fn examples(genes: &[&str]) -> String {
+    let shown = genes.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    match genes.len() {
+        0..=3 => shown,
+        n => format!("{shown} and {} more", n - 3),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    fn run(m: Modalities, opts: &IntegrationOptions) -> String {
+        derive_insights(&m, opts, &[], &[])
+            .iter()
+            .map(|i| format!("{} {}\n", i.level.as_str(), i.message))
+            .collect()
+    }
+
+    #[test]
+    fn titv_warning_follows_the_configured_limits() {
+        let mut g = genomics(&["X"]);
+        g.snp_count = 5000;
+        g.titv_ratio = 1.7;
+        let m = Modalities { genomics: Some(&g), ..Default::default() };
+        assert!(run(m, &Default::default()).contains("Ti/Tv ratio of 1.70 is below 1.8"));
+        let relaxed = IntegrationOptions { titv_warn_below: 1.5, ..Default::default() };
+        assert!(!run(m, &relaxed).contains("Ti/Tv ratio of"));
+    }
+
+    #[test]
+    fn unannotated_driver_variants_are_not_called_pathogenic() {
+        let mut g = genomics(&["TP53"]);
+        fn m(g: &GenomicsSummary) -> Modalities<'_> {
+            Modalities { genomics: Some(g), ..Default::default() }
         }
+        assert!(run(m(&g), &Default::default()).contains("CRIT Protein-altering"));
+        g.high_impact[0].impact = None;
+        let text = run(m(&g), &Default::default());
+        assert!(!text.contains("CRIT") && text.contains("effect is not annotated"), "{text}");
+    }
+
+    #[test]
+    fn array_data_is_not_reported_as_global_hypomethylation() {
+        let mut e = epigenomics([]);
+        (e.total_sites, e.global_methylation_pct) = (850_000, 38.0);
+        fn m(e: &EpigenomicsSummary) -> Modalities<'_> {
+            Modalities { epigenomics: Some(e), ..Default::default() }
+        }
+        assert!(!run(m(&e), &Default::default()).contains("CRIT"));
+        e.total_sites = 28_000_000;
+        assert!(run(m(&e), &Default::default()).contains("CRIT Global methylation of 38.0%"));
+    }
+
+    #[test]
+    fn ensembl_ids_are_pointed_out() {
+        let t = transcriptomics((0..5).map(|i| (format!("ENSG0000000{i}.4"), 5.0)));
+        let m = Modalities { transcriptomics: Some(&t), ..Default::default() };
+        assert!(run(m, &Default::default()).contains("Ensembl"));
     }
 }

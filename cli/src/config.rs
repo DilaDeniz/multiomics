@@ -24,9 +24,9 @@ pub enum Preset {
     Clinical,
 }
 
-/// Return a `BioomicsConfig` pre-tuned for the given preset.
-pub fn preset_config(preset: Preset) -> BioomicsConfig {
-    let mut cfg = BioomicsConfig::default();
+/// Return a `Config` pre-tuned for the given preset.
+pub fn preset_config(preset: Preset) -> Config {
+    let mut cfg = Config::default();
     match preset {
         Preset::Cancer => {
             cfg.genomics.high_impact_qual = 20.0;
@@ -44,7 +44,6 @@ pub fn preset_config(preset: Preset) -> BioomicsConfig {
             cfg.genomics.titv_warn_below = 1.2;
             cfg.genomics.titv_warn_above = 4.5;
             cfg.transcriptomics.expressed_tpm = 0.5;
-            cfg.epigenomics.cpg_island_min_gc = 0.45;
             cfg.epigenomics.cpg_island_min_cpoe = 0.5;
             cfg.output.report_title = "Plant Genomics Report".into();
         }
@@ -60,7 +59,6 @@ pub fn preset_config(preset: Preset) -> BioomicsConfig {
         }
         Preset::Wgbs => {
             cfg.epigenomics.cpg_island_min_len = 300;
-            cfg.epigenomics.cpg_island_min_gc = 0.55;
             cfg.epigenomics.cpg_island_min_cpoe = 0.65;
             cfg.epigenomics.hypermeth_threshold = 75.0;
             cfg.epigenomics.hypometh_threshold = 25.0;
@@ -90,7 +88,7 @@ pub fn preset_config(preset: Preset) -> BioomicsConfig {
 /// Master configuration. All fields have sensible defaults via `Default`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
-pub struct BioomicsConfig {
+pub struct Config {
     pub genomics: GenomicsConfig,
     pub transcriptomics: TranscriptomicsConfig,
     pub epigenomics: EpigenomicsConfig,
@@ -140,8 +138,10 @@ pub struct EpigenomicsConfig {
     pub global_meth_warn_below: f64,
     /// Minimum CpG island length in bp (Gardiner-Garden criterion).
     pub cpg_island_min_len: u64,
-    /// Minimum GC fraction for CpG island detection.
-    pub cpg_island_min_gc: f64,
+    /// No effect: a BED file carries no sequence. Accepted so that older
+    /// configuration files still load.
+    #[serde(skip_serializing)]
+    pub cpg_island_min_gc: Option<f64>,
     /// Minimum CpO/E ratio for CpG island detection.
     pub cpg_island_min_cpoe: f64,
     /// Methylation above this is "hypermethylated" (per-region).
@@ -157,7 +157,7 @@ pub struct AtacConfig {
     pub min_signal: f64,
     /// Minimum q-value (−log₁₀) for a peak to be considered significant.
     pub min_qvalue: f64,
-    /// Top N peaks to keep per chromosome.
+    /// Number of strongest peaks to report.
     pub top_n_peaks: usize,
 }
 
@@ -183,23 +183,31 @@ pub struct IntegrationConfig {
 pub struct OutputConfig {
     /// Title displayed in the HTML report header.
     pub report_title: String,
-    /// Include raw per-record data arrays in JSON output.
+    /// Add per-gene and per-variant tables to the JSON output (`raw_data`).
     pub include_raw_data: bool,
-    /// Colour scheme: "dark" (default) or "light".
-    pub color_scheme: String,
+    /// Colour scheme of the HTML report: "dark" (default) or "light".
+    pub color_scheme: ColorScheme,
     /// Maximum insights to show in TUI panel.
     pub max_tui_insights: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+    Dark,
+    Light,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PerformanceConfig {
-    /// Records per rayon chunk. Tune for your L2 cache size.
+    /// Records per parallel task (0 = automatic).
     pub chunk_size: usize,
     /// Stack size per rayon worker thread in bytes.
     pub thread_stack_bytes: usize,
-    /// Pre-allocate this many records when parsing (0 = auto).
-    pub preallocate_records: usize,
+    /// No effect; accepted so that older configuration files still load.
+    #[serde(skip_serializing)]
+    pub preallocate_records: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,7 +217,7 @@ pub struct CompareConfig {
     pub case_label: String,
     /// Label for the control/normal group in comparison reports.
     pub control_label: String,
-    /// Log₂FC threshold for variant-level comparison insights.
+    /// Ratio of variant counts at which the burden is reported as different.
     pub variant_fc_threshold: f64,
     /// Methylation difference (absolute) to flag as differentially methylated.
     pub delta_meth_threshold: f64,
@@ -245,7 +253,7 @@ impl Default for EpigenomicsConfig {
             global_meth_crit_below: 40.0,
             global_meth_warn_below: 55.0,
             cpg_island_min_len: 200,
-            cpg_island_min_gc: 0.5,
+            cpg_island_min_gc: None,
             cpg_island_min_cpoe: 0.6,
             hypermeth_threshold: 80.0,
             hypometh_threshold: 20.0,
@@ -266,7 +274,7 @@ impl Default for AtacConfig {
 impl Default for IntegrationConfig {
     fn default() -> Self {
         Self {
-            min_pathway_overlap: 1,
+            min_pathway_overlap: 2,
             top_n_pathways: 20,
             gsea_n_permutations: 1000,
             gsea_min_size: 10,
@@ -281,7 +289,7 @@ impl Default for OutputConfig {
         Self {
             report_title: "Multiomics Report".into(),
             include_raw_data: false,
-            color_scheme: "dark".into(),
+            color_scheme: ColorScheme::Dark,
             max_tui_insights: 12,
         }
     }
@@ -290,9 +298,9 @@ impl Default for OutputConfig {
 impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
-            chunk_size: 65_536,
+            chunk_size: 0,
             thread_stack_bytes: 8 * 1024 * 1024,
-            preallocate_records: 0,
+            preallocate_records: None,
         }
     }
 }
@@ -308,27 +316,13 @@ impl Default for CompareConfig {
     }
 }
 
-/// Load config from a TOML file, merging with defaults.
-///
-/// This is a convenience function that loads a fresh config using only the
-/// file contents and built-in defaults. For preset-aware loading, prefer
-/// [`load_config_onto`].
-#[allow(dead_code)]
-pub fn load_config(path: &Path) -> Result<BioomicsConfig> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("Cannot read config '{}'", path.display()))?;
-    let cfg: BioomicsConfig =
-        toml::from_str(&raw).with_context(|| format!("Invalid TOML in '{}'", path.display()))?;
-    Ok(cfg)
-}
-
 /// Load a TOML config file on top of an existing `base` config.
 ///
 /// Only the sections (tables) that are explicitly present in the TOML file
 /// override the corresponding section of `base`. Missing sections keep the
 /// base values. This lets `--preset` set defaults that `--config` can
 /// selectively override.
-pub fn load_config_onto(path: &Path, base: BioomicsConfig) -> Result<BioomicsConfig> {
+pub fn load_config_onto(path: &Path, base: Config) -> Result<Config> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Cannot read config '{}'", path.display()))?;
 
@@ -370,13 +364,51 @@ pub fn load_config_onto(path: &Path, base: BioomicsConfig) -> Result<BioomicsCon
 
     let merged_str =
         toml::to_string_pretty(&base_val).expect("merged config is always serializable");
-    let cfg: BioomicsConfig = toml::from_str(&merged_str)
-        .with_context(|| format!("Invalid merged config from '{}'", path.display()))?;
+    let cfg: Config = toml::from_str(&merged_str)
+        .with_context(|| format!("Invalid configuration in '{}'", path.display()))?;
+    if cfg.epigenomics.cpg_island_min_gc.is_some() || cfg.performance.preallocate_records.is_some() {
+        log::warn!("cpg_island_min_gc and preallocate_records have no effect and can be removed");
+    }
     Ok(cfg)
 }
 
 /// Serialize the default config to TOML for `--dump-config`.
 pub fn dump_default_config() -> String {
-    toml::to_string_pretty(&BioomicsConfig::default())
+    toml::to_string_pretty(&Config::default())
         .expect("default config is always serializable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(text: &str, base: Config) -> Result<Config> {
+        let name = format!("multiomics_cfg_{}_{:p}.toml", std::process::id(), text);
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        let cfg = load_config_onto(&path, base);
+        std::fs::remove_file(path).unwrap();
+        cfg
+    }
+
+    #[test]
+    fn file_overrides_only_the_fields_it_names() {
+        let cfg = load("[transcriptomics]\npadj_threshold = 0.2\n", preset_config(Preset::Cancer)).unwrap();
+        assert_eq!(cfg.transcriptomics.padj_threshold, 0.2);
+        assert_eq!(cfg.transcriptomics.log2fc_threshold, 1.5);
+        assert_eq!(cfg.compare.case_label, "tumor");
+    }
+
+    #[test]
+    fn dumped_defaults_and_old_files_load() {
+        load(&dump_default_config(), Config::default()).unwrap();
+        let old = "[performance]\npreallocate_records = 0\n[epigenomics]\ncpg_island_min_gc = 0.5\n";
+        load(old, Config::default()).unwrap();
+    }
+
+    #[test]
+    fn typos_are_errors() {
+        assert!(load("[genomics]\nhigh_impct_qual = 3\n", Config::default()).is_err());
+        assert!(load("[output]\ncolor_scheme = \"blue\"\n", Config::default()).is_err());
+    }
 }

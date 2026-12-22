@@ -1,74 +1,43 @@
 pub mod app;
-pub mod events;
-pub mod widgets;
+mod widgets;
 
-pub use app::{new_shared_state, AppState, SharedState};
-pub use events::{poll_event, AppEvent};
-pub use widgets::render;
+pub use app::SharedState;
+
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::{
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 
-/// Run the TUI render loop, blocking until the pipeline sets `state.done` or the user quits.
-///
-/// The loop renders at ~10 fps (100 ms tick). State is read under the Mutex at each tick.
-pub fn run_tui(state: SharedState) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Finished,
+    /// The user pressed q or Ctrl-C.
+    Aborted,
+}
 
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let tick = Duration::from_millis(100);
+/// Draw the progress display until `finished` returns true or the user quits.
+pub fn run_tui(state: &SharedState, finished: impl Fn() -> bool) -> Result<Exit> {
+    let mut terminal = ratatui::try_init()?;
     let start = Instant::now();
-
-    loop {
-        // Read state snapshot under lock
-        let snapshot = {
-            let mut s = state.lock().expect("state mutex poisoned");
-            s.elapsed_secs = start.elapsed().as_secs();
-            AppState {
-                phase: s.phase.clone(),
-                genomics_pct: s.genomics_pct,
-                genomics_rps: s.genomics_rps,
-                transcr_pct: s.transcr_pct,
-                transcr_rps: s.transcr_rps,
-                epigen_pct: s.epigen_pct,
-                epigen_rps: s.epigen_rps,
-                integration_pct: s.integration_pct,
-                elapsed_secs: s.elapsed_secs,
-                eta_secs: s.eta_secs,
-                insights_live: s.insights_live.clone(),
-                error: s.error.clone(),
-                done: s.done,
+    let mut run = || -> Result<Exit> {
+        loop {
+            // A panic in the pipeline is reported after the display is gone.
+            let snapshot = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            terminal.draw(|f| widgets::render(f, &snapshot, start.elapsed().as_secs()))?;
+            if finished() {
+                return Ok(Exit::Finished);
             }
-        };
-
-        terminal.draw(|frame| render(frame, &snapshot))?;
-
-        if let Some(AppEvent::Quit) = poll_event(tick)? {
-            break;
+            if event::poll(Duration::from_millis(100))? {
+                if let Event::Key(k) = event::read()? {
+                    let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
+                    if k.kind == KeyEventKind::Press && (k.code == KeyCode::Char('q') || ctrl_c) {
+                        return Ok(Exit::Aborted);
+                    }
+                }
+            }
         }
-
-        if snapshot.done || snapshot.error.is_some() {
-            // Give user a moment to read the final state
-            std::thread::sleep(Duration::from_millis(500));
-            break;
-        }
-    }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
-    Ok(())
+    };
+    let result = run();
+    ratatui::restore();
+    result
 }

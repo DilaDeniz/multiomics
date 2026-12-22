@@ -1,9 +1,11 @@
-//! KNN graph construction via random-projection approximate nearest neighbours.
-//!
-//! Uses 20 random unit projections to find candidate neighbours, then
-//! resolves exact Euclidean distances among candidates.
+//! KNN graph construction: exact for up to 20 000 cells, random-projection
+//! approximate nearest neighbours above that.
 
 use ndarray::Array2;
+use rayon::prelude::*;
+
+/// Largest data set searched exhaustively.
+const MAX_EXACT_CELLS: usize = 20_000;
 
 /// Sparse KNN graph over cells.
 pub struct KnnGraph {
@@ -15,9 +17,9 @@ pub struct KnnGraph {
     pub neighbors: Vec<Vec<u32>>,
 }
 
-/// Build an approximate KNN graph from a cell embedding.
+/// Build a KNN graph from a cell embedding by Euclidean distance.
 ///
-/// Uses random-projection LSH (20 projections, ±15 position window) to
+/// Above 20 000 cells, uses random-projection LSH (20 projections, ±15 position window) to
 /// identify candidates, then ranks by exact Euclidean distance.
 ///
 /// `embedding`: `[n_cells, n_components]`.
@@ -31,8 +33,27 @@ pub fn build_knn_graph(embedding: &Array2<f32>, k: usize) -> KnnGraph {
         };
     }
 
+    let k_actual = k.min(n_cells - 1);
+    let embedding = embedding.as_standard_layout();
+    let row = |i: usize| &embedding.as_slice().unwrap()[i * n_components..(i + 1) * n_components];
+    let nearest = |i: usize, candidates: &mut dyn Iterator<Item = usize>| -> Vec<u32> {
+        let mut dists: Vec<(f32, u32)> =
+            candidates.filter(|&c| c != i).map(|c| (squared_distance(row(i), row(c)), c as u32)).collect();
+        let closer = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if k_actual < dists.len() {
+            dists.select_nth_unstable_by(k_actual, closer);
+            dists.truncate(k_actual);
+        }
+        dists.sort_unstable_by(closer);
+        dists.into_iter().map(|d| d.1).collect()
+    };
+    if n_cells <= MAX_EXACT_CELLS {
+        let neighbors = (0..n_cells).into_par_iter().map(|i| nearest(i, &mut (0..n_cells))).collect();
+        return KnnGraph { n_cells, k: k_actual, neighbors };
+    }
+
     const N_PROJ: usize = 20;
-    const WINDOW: usize = 15;
+    let window = 15.max(k_actual);
 
     // Generate random unit projection vectors via xorshift + Box-Muller
     let projections = random_projections(n_components, N_PROJ);
@@ -72,55 +93,29 @@ pub fn build_knn_graph(embedding: &Array2<f32>, k: usize) -> KnnGraph {
         }
     }
 
-    // Build candidate sets per cell
-    let k_actual = k.min(n_cells.saturating_sub(1));
-    let mut neighbors: Vec<Vec<u32>> = Vec::with_capacity(n_cells);
+    let neighbors = pos_in_order
+        .par_iter()
+        .enumerate()
+        .map(|(i, cell_positions)| {
+            let mut candidates: Vec<usize> = cell_positions
+                .iter()
+                .zip(&sorted_orders)
+                .flat_map(|(&rank, order)| {
+                    &order[rank.saturating_sub(window)..(rank + window + 1).min(n_cells)]
+                })
+                .copied()
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            nearest(i, &mut candidates.into_iter())
+        })
+        .collect();
 
-    for (i, cell_positions) in pos_in_order.iter().enumerate() {
-        let mut candidates = ahash::AHashSet::new();
-        for (p, &rank) in cell_positions.iter().enumerate() {
-            let lo = rank.saturating_sub(WINDOW);
-            let hi = (rank + WINDOW + 1).min(n_cells);
-            for &c in &sorted_orders[p][lo..hi] {
-                if c != i {
-                    candidates.insert(c);
-                }
-            }
-        }
-
-        // Compute exact distances to all candidates
-        let row_i = embedding.row(i);
-        let mut dists: Vec<(u32, f32)> = candidates
-            .into_iter()
-            .map(|c| {
-                let row_c = embedding.row(c);
-                let d = euclidean_dist(
-                    row_i.as_slice().unwrap_or(&[]),
-                    row_c.as_slice().unwrap_or(&[]),
-                );
-                (c as u32, d)
-            })
-            .collect();
-
-        dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        dists.truncate(k_actual);
-        neighbors.push(dists.into_iter().map(|(c, _)| c).collect());
-    }
-
-    KnnGraph {
-        n_cells,
-        k: k_actual,
-        neighbors,
-    }
+    KnnGraph { n_cells, k: k_actual, neighbors }
 }
 
-/// Euclidean distance between two slices of equal length.
-fn euclidean_dist(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f32>()
-        .sqrt()
+fn squared_distance(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
 /// Generate `n_proj` random unit vectors of dimension `dim` using

@@ -1,29 +1,27 @@
-"""multiomics_py — Python bindings for Multiomics.
+"""Python bindings for multiomics.
 
-This thin wrapper imports the compiled Rust extension ``multiomics_py._core`` and
-re-exports every public function with automatic JSON decoding so that callers
-always receive plain Python ``dict`` / ``list`` objects.
+Every function returns plain ``dict`` / ``list`` objects whose keys mirror the
+summary structs of the Rust crates, and raises ``RuntimeError`` on bad input.
 
-Example usage
--------------
->>> import multiomics_py as bmo
->>> genomics = bmo.analyze_vcf("variants.vcf")
->>> transcr  = bmo.analyze_tsv("expr.tsv")
->>> epigen   = bmo.analyze_bed("meth.bed")
->>> result   = bmo.run_full_pipeline("variants.vcf", "expr.tsv", "meth.bed")
->>> enriched = bmo.enrich_pathways(["TP53", "KRAS", "BRCA1"], min_overlap=2)
+>>> import multiomics_py as mo
+>>> genomics = mo.analyze_vcf("variants.vcf.gz")
+>>> transcr  = mo.analyze_tsv("counts.tsv", raw_counts=True)
+>>> epigen   = mo.analyze_bed("meth.bed")
+>>> result   = mo.run_full_pipeline("variants.vcf", "tpm.tsv", "meth.bed")
+>>> enriched = mo.enrich_pathways(["TP53", "KRAS", "BRCA1"])
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Iterable, Sequence
+from os import PathLike, fspath
+from typing import Any, Union
 
-from multiomics_py import _core  # type: ignore[import]
+from multiomics_py import _core
 
 __version__: str = _core.__version__
 __all__ = [
-    "__version__",
     "analyze_vcf",
     "analyze_tsv",
     "analyze_bed",
@@ -33,218 +31,99 @@ __all__ = [
     "run_integration_from_json",
 ]
 
+Path = Union[str, "PathLike[str]"]
 
-def analyze_vcf(path: str) -> dict[str, Any]:
-    """Parse a VCF file and return a ``GenomicsSummary`` dict.
 
-    Parameters
-    ----------
-    path:
-        Filesystem path to the VCF file (plain or gzip-compressed).
+def _path(path: Path | None) -> str | None:
+    return None if path is None else fspath(path)
 
-    Returns
-    -------
-    dict
-        Keys mirror the ``GenomicsSummary`` Rust struct:
-        ``total_variants``, ``snp_count``, ``indel_count``, ``titv_ratio``,
-        ``per_chrom``, ``high_impact``, ``af_histogram``, ``unique_positions``,
-        ``high_impact_genes``.
 
-    Raises
-    ------
-    RuntimeError
-        If the file cannot be opened or parsed.
+def analyze_vcf(
+    path: Path, sample: str | None = None, include_filtered: bool = False
+) -> dict[str, Any]:
+    """Analyse a VCF file, plain or gzip-compressed.
+
+    ``sample`` picks the sample column (default: the tumor sample, else the
+    first). Records with a failing FILTER are skipped unless
+    ``include_filtered`` is set.
     """
-    return json.loads(_core.analyze_vcf(path))
+    return json.loads(_core.analyze_vcf(fspath(path), sample, include_filtered))
 
 
-def analyze_tsv(path: str) -> dict[str, Any]:
-    """Parse a gene-expression TSV file and return a ``TranscriptomicsSummary`` dict.
+def analyze_tsv(
+    path: Path,
+    raw_counts: bool = False,
+    control_samples: Sequence[str] | None = None,
+    case_samples: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Analyse a genes-by-samples expression matrix (TPM, or raw counts).
 
-    The TSV must have a header row with sample names followed by rows of the
-    form ``gene_id\\t<tpm1>\\t<tpm2>\\t...``.
-
-    Parameters
-    ----------
-    path:
-        Filesystem path to the expression matrix TSV.
-
-    Returns
-    -------
-    dict
-        Keys mirror the ``TranscriptomicsSummary`` Rust struct:
-        ``total_genes``, ``expressed_genes``, ``low_expression_genes``,
-        ``gene_stats``, ``top_100_expressed``, ``diff_expr``,
-        ``sample_count``, ``sample_names``.
-
-    Raises
-    ------
-    RuntimeError
-        If the file cannot be opened or parsed.
+    Differential expression compares ``case_samples`` with ``control_samples``;
+    by default the first half of the columns is the control group. TPM uses a
+    Welch t-test, raw counts a negative-binomial model.
     """
-    return json.loads(_core.analyze_tsv(path))
+    control = None if control_samples is None else list(control_samples)
+    case = None if case_samples is None else list(case_samples)
+    return json.loads(_core.analyze_tsv(fspath(path), raw_counts, control, case))
 
 
-def analyze_bed(path: str) -> dict[str, Any]:
-    """Parse a BED methylation file and return an ``EpigenomicsSummary`` dict.
-
-    Expected ENCODE bisulfite BED format:
-    ``chrom start end name score strand``
-    where *score* is the methylation percentage on the 0–1000 scale.
-
-    Parameters
-    ----------
-    path:
-        Filesystem path to the BED file.
-
-    Returns
-    -------
-    dict
-        Keys mirror the ``EpigenomicsSummary`` Rust struct:
-        ``total_sites``, ``global_methylation_pct``, ``per_chrom``,
-        ``cpg_islands``, ``hypermethylated``, ``hypomethylated``.
-
-    Raises
-    ------
-    RuntimeError
-        If the file cannot be opened or parsed.
-    """
-    return json.loads(_core.analyze_bed(path))
+def analyze_bed(path: Path, chronological_age: float | None = None) -> dict[str, Any]:
+    """Analyse a methylation file (bedGraph, BED6, Bismark .cov or bedMethyl)."""
+    return json.loads(_core.analyze_bed(fspath(path), chronological_age))
 
 
 def enrich_pathways(
-    genes: list[str],
-    min_overlap: int = 2,
+    genes: Iterable[str], min_overlap: int = 2, background: Iterable[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Run hypergeometric pathway enrichment against the built-in KEGG table.
+    """Over-representation of ``genes`` in the built-in core pathway lists.
 
-    Parameters
-    ----------
-    genes:
-        List of HGNC gene symbols (case-insensitive).
-    min_overlap:
-        Minimum number of query genes that must overlap a pathway for it to
-        appear in the results. Default: 2.
-
-    Returns
-    -------
-    list[dict]
-        Each element contains:
-        ``pathway_id``, ``pathway_name``, ``overlap``, ``pathway_size``,
-        ``query_size``, ``score``, ``p_value``, ``padj``.
-        Sorted by BH-adjusted p-value ascending (most significant first).
-
-    Raises
-    ------
-    RuntimeError
-        On serialisation failure (extremely unlikely).
+    ``background`` holds all genes that could have been found; without it, the
+    union of the pathways is used. Sorted by adjusted p-value.
     """
-    return json.loads(_core.enrich_pathways(genes, min_overlap))
+    universe = None if background is None else list(background)
+    return json.loads(_core.enrich_pathways(list(genes), min_overlap, universe))
 
 
 def gsea_preranked(
-    ranked: list[tuple[str, float]],
+    ranked: Iterable[tuple[str, float]],
+    gmt: Path | None = None,
     min_size: int = 5,
+    max_size: int = 500,
     n_perm: int = 1000,
 ) -> list[dict[str, Any]]:
-    """Run a lightweight pre-ranked GSEA against the built-in KEGG pathway table.
+    """Pre-ranked GSEA of ``(gene, metric)`` pairs, in any order.
 
-    This is a KS-style enrichment score (Kolmogorov-Smirnov inspired) with a
-    permutation-based p-value, suitable for exploratory analysis. For
-    publication-quality results use a dedicated tool (GSEApy, fgsea).
-
-    Parameters
-    ----------
-    ranked:
-        List of ``(gene_symbol, metric)`` tuples sorted **descending** by
-        metric (e.g. log₂FC × −log₁₀(p)).
-    min_size:
-        Minimum number of ranked genes that must be present in a pathway for
-        it to be tested. Default: 5.
-    n_perm:
-        Number of permutations for p-value estimation. Default: 1000.
-
-    Returns
-    -------
-    list[dict]
-        Each element contains:
-        ``pathway_id``, ``pathway_name``, ``nes``, ``p_value``,
-        ``pathway_size``, ``leading_edge``.
-        Sorted by NES descending.
-
-    Raises
-    ------
-    RuntimeError
-        If ``ranked`` is empty or serialisation fails.
+    Tests the gene sets of the ``gmt`` file, or the built-in pathways without
+    one. Small p-values are estimated by adaptive multilevel sampling.
     """
-    return json.loads(_core.gsea_preranked(ranked, min_size, n_perm))
+    pairs = [(gene, float(metric)) for gene, metric in ranked]
+    return json.loads(_core.gsea_preranked(pairs, _path(gmt), min_size, max_size, n_perm))
 
 
 def run_full_pipeline(
-    vcf: str,
-    tsv: str,
-    bed: str,
+    vcf: Path | None = None,
+    tsv: Path | None = None,
+    bed: Path | None = None,
     no_ml: bool = False,
+    raw_counts: bool = False,
 ) -> dict[str, Any]:
-    """Run the complete multi-omics integration pipeline.
+    """Analyse the given files and integrate the results.
 
-    Parses all three input files concurrently, runs per-modality analyses, and
-    then performs cross-modality integration: Pearson correlation, PCA, pathway
-    enrichment, and biological insight derivation.
-
-    Parameters
-    ----------
-    vcf:
-        Path to the VCF variant file.
-    tsv:
-        Path to the gene-expression matrix TSV.
-    bed:
-        Path to the BED methylation file.
-    no_ml:
-        When ``True`` skip PCA and correlation (returns identity matrix).
-        Default: ``False``.
-
-    Returns
-    -------
-    dict
-        Keys mirror the ``IntegrationSummary`` Rust struct:
-        ``correlation_matrix``, ``pca``, ``top_pathways``, ``insights``.
-
-    Raises
-    ------
-    RuntimeError
-        If any input file cannot be parsed or integration analysis fails.
+    Any of the three may be left out. ``no_ml`` skips the correlations and the
+    joint factor analysis.
     """
-    return json.loads(_core.run_full_pipeline(vcf, tsv, bed, no_ml))
+    return json.loads(
+        _core.run_full_pipeline(_path(vcf), _path(tsv), _path(bed), no_ml, raw_counts)
+    )
 
 
 def run_integration_from_json(
-    genomics_json: str,
-    transcr_json: str,
-    epigen_json: str,
+    genomics_json: str | None = None,
+    transcr_json: str | None = None,
+    epigen_json: str | None = None,
+    no_ml: bool = False,
 ) -> dict[str, Any]:
-    """Re-run integration using pre-computed JSON modality summaries.
-
-    Useful when you already have summaries from previous runs and only want to
-    re-run the integration layer without re-parsing raw files.
-
-    Parameters
-    ----------
-    genomics_json:
-        JSON string produced by :func:`analyze_vcf` (or its ``_core`` counterpart).
-    transcr_json:
-        JSON string produced by :func:`analyze_tsv`.
-    epigen_json:
-        JSON string produced by :func:`analyze_bed`.
-
-    Returns
-    -------
-    dict
-        Same structure as :func:`run_full_pipeline`.
-
-    Raises
-    ------
-    RuntimeError
-        If any JSON string is malformed or integration fails.
-    """
-    return json.loads(_core.run_integration_from_json(genomics_json, transcr_json, epigen_json))
+    """Integrate summaries computed earlier, given as JSON strings."""
+    return json.loads(
+        _core.run_integration_from_json(genomics_json, transcr_json, epigen_json, no_ml)
+    )

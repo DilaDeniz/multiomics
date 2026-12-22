@@ -1,11 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// One record from a 6-column BED methylation file.
-///
-/// Standard ENCODE bisulfite BED format:
-/// `chrom  start  end  name  score  strand`
-/// where `score` is methylation percentage (0–1000, divide by 10 for %).
+/// Methylation of one cytosine, whatever file format it came from.
 #[derive(Debug, Clone)]
 pub struct MethylationRecord {
     pub chrom: String,
@@ -17,6 +13,34 @@ pub struct MethylationRecord {
     pub gene: Option<String>,
 }
 
+/// Run-time settings for the epigenomics analysis.
+#[derive(Debug, Clone)]
+pub struct EpigenomicsOptions {
+    /// Regions with mean methylation above this are hypermethylated (percent).
+    pub hypermeth_threshold: f64,
+    /// Regions with mean methylation below this are hypomethylated (percent).
+    pub hypometh_threshold: f64,
+    pub cpg_island_min_len: u64,
+    pub cpg_island_min_cpoe: f64,
+    /// Donor age in years; enables the age-acceleration estimate.
+    pub chronological_age: Option<f64>,
+    /// Records per parallel task; 0 = automatic.
+    pub chunk_size: usize,
+}
+
+impl Default for EpigenomicsOptions {
+    fn default() -> Self {
+        Self {
+            hypermeth_threshold: 80.0,
+            hypometh_threshold: 20.0,
+            cpg_island_min_len: 200,
+            cpg_island_min_cpoe: 0.6,
+            chronological_age: None,
+            chunk_size: 0,
+        }
+    }
+}
+
 /// A detected CpG island.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CpGIsland {
@@ -24,10 +48,9 @@ pub struct CpGIsland {
     pub start: u64,
     pub end: u64,
     pub length: u64,
-    pub gc_percent: f64,
     pub mean_methylation: f64,
-    /// Observed-to-expected CpG ratio (CpO/E). Values ≥ 0.6 define CpG islands
-    /// under the Gardiner-Garden & Frommer (1987) criterion.
+    /// Observed-to-expected CpG ratio (CpO/E), assuming 50 % GC because a BED
+    /// file carries no sequence. ≥ 0.6 is the Gardiner-Garden & Frommer cut-off.
     pub cpoe: f64,
 }
 
@@ -43,9 +66,9 @@ pub struct ChromMethylation {
 /// Classification of a methylation region.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RegionKind {
-    /// Mean methylation > 80%.
+    /// Mean methylation above the configured threshold (default 80 %).
     Hypermethylated,
-    /// Mean methylation < 20%.
+    /// Mean methylation below the configured threshold (default 20 %).
     Hypomethylated,
 }
 

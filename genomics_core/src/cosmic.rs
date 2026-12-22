@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::alleles::AlleleChange;
 use crate::types::VariantRecord;
 use crate::cosmic_ref::{COSMIC_SBS, N_CHANNELS};
 
@@ -131,14 +131,9 @@ pub fn compute_sbs6_spectrum(variants: &[VariantRecord]) -> SbsSpectrum6 {
     let mut t_to_g = 0u64;
 
     for v in variants {
-        if v.ref_allele.len() != 1 || v.alt_allele.len() != 1 {
-            continue; // skip indels and MNPs
-        }
-        let r = v.ref_allele.as_bytes()[0].to_ascii_uppercase();
-        let a = v.alt_allele.as_bytes()[0].to_ascii_uppercase();
-        if r == a {
-            continue;
-        }
+        let AlleleChange::Snv(r, a) = v.change() else {
+            continue; // skip indels, MNVs and symbolic alleles
+        };
         // Normalize: convert to pyrimidine context
         let (ref_py, alt_py) = match to_pyrimidine(r) {
             Some(rp) if rp == r => {
@@ -382,12 +377,11 @@ pub fn compute_sbs96_spectrum(
     let mut skipped = 0u64;
 
     for v in variants {
-        if v.ref_allele.len() != 1 || v.alt_allele.len() != 1 {
+        // Padded SNVs (REF longer than 1 bp) are left out: their position differs from POS.
+        let AlleleChange::Snv(refb, altb) = v.change() else {
             continue; // only SNVs carry trinucleotide context
-        }
-        let refb = v.ref_allele.as_bytes()[0].to_ascii_uppercase();
-        let altb = v.alt_allele.as_bytes()[0].to_ascii_uppercase();
-        if refb == altb {
+        };
+        if v.ref_allele.len() != 1 {
             continue;
         }
         let seq = match ref_seqs.get(&v.chrom) {
@@ -403,6 +397,10 @@ pub fn compute_sbs96_spectrum(
             continue;
         }
         let center = (v.pos - 1) as usize;
+        if !seq[center].eq_ignore_ascii_case(&refb) {
+            skipped += 1; // REF disagrees with the reference: context would be meaningless
+            continue;
+        }
         let p5 = seq[center - 1];
         let p3 = seq[center + 1];
         match sbs96_channel_index(p5, refb, altb, p3) {
@@ -458,15 +456,8 @@ fn least_squares_on_columns(
     }
     // Gaussian elimination with partial pivoting on [G | c].
     for p in 0..k {
-        let mut pivot = p;
-        let mut best = g[p][p].abs();
-        for r in (p + 1)..k {
-            if g[r][p].abs() > best {
-                best = g[r][p].abs();
-                pivot = r;
-            }
-        }
-        if best < 1e-12 {
+        let pivot = (p..k).max_by(|&a, &b| g[a][p].abs().total_cmp(&g[b][p].abs()))?;
+        if g[pivot][p].abs() < 1e-12 {
             return None; // singular / rank-deficient passive set
         }
         if pivot != p {
@@ -474,9 +465,11 @@ fn least_squares_on_columns(
             c.swap(p, pivot);
         }
         for r in (p + 1)..k {
-            let factor = g[r][p] / g[p][p];
-            for col in p..k {
-                g[r][col] -= factor * g[p][col];
+            let (above, below) = g.split_at_mut(r);
+            let (row_p, row) = (&above[p], &mut below[0]);
+            let factor = row[p] / row_p[p];
+            for (x, y) in row[p..].iter_mut().zip(&row_p[p..]) {
+                *x -= factor * y;
             }
             c[r] -= factor * c[p];
         }
@@ -726,29 +719,6 @@ pub fn compute_mutational_signatures_with_context(
     }
 }
 
-/// Reference-guided COSMIC analysis reading the reference FASTA at `reference_path`.
-///
-/// Only the chromosomes referenced by `variants` are loaded, mirroring the
-/// memory-frugal strategy used for reference-guided HRD scoring.
-pub fn compute_mutational_signatures_with_reference(
-    variants: &[VariantRecord],
-    reference_path: &std::path::Path,
-) -> anyhow::Result<MutationalSignatureResult> {
-    use memmap2::Mmap;
-
-    let file = std::fs::File::open(reference_path).map_err(|e| {
-        anyhow::anyhow!("Cannot open reference FASTA '{}': {e}", reference_path.display())
-    })?;
-    // SAFETY: file is not modified while this process holds the Mmap.
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| anyhow::anyhow!("Cannot mmap reference FASTA: {e}"))?;
-    let _ = mmap.advise(memmap2::Advice::Sequential);
-
-    let needed: HashSet<&str> = variants.iter().map(|v| v.chrom.as_str()).collect();
-    let ref_seqs = crate::cancer::parse_fasta_selective_pub(mmap.as_ref(), &needed);
-
-    Ok(compute_mutational_signatures_with_context(variants, &ref_seqs))
-}
 
 #[cfg(test)]
 mod tests {
@@ -763,8 +733,7 @@ mod tests {
             alt_allele: a.to_string(),
             qual: 50.0,
             titv: TiTvClass::Transition,
-            af: None,
-            gene: None,
+            ..Default::default()
         }
     }
 
@@ -971,10 +940,8 @@ mod tests {
         // SBS4 (tobacco, C>A) and SBS7a (UV, C>T) are near-orthogonal.
         let i4 = COSMIC_SBS.iter().position(|s| s.name == "SBS4").unwrap();
         let i7 = COSMIC_SBS.iter().position(|s| s.name == "SBS7a").unwrap();
-        let mut fractions = vec![0.0; 96];
-        for k in 0..96 {
-            fractions[k] = 0.5 * COSMIC_SBS[i4].profile[k] + 0.5 * COSMIC_SBS[i7].profile[k];
-        }
+        let (a, b) = (&COSMIC_SBS[i4].profile, &COSMIC_SBS[i7].profile);
+        let fractions = a.iter().zip(b.iter()).map(|(x, y)| 0.5 * x + 0.5 * y).collect();
         let spectrum = Sbs96Spectrum { counts: vec![0; 96], fractions, total: 2000, skipped_no_context: 0 };
         let (exposures, cosine) = deconvolve_sbs96(&spectrum);
         assert!(cosine > 0.99, "cosine = {cosine}");

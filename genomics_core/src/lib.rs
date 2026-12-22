@@ -1,9 +1,11 @@
 pub mod accum;
+pub mod alleles;
 pub mod cancer;
 pub mod cnv;
 pub mod cosmic;
 pub mod cosmic_ref;
 pub mod prs;
+pub mod reference;
 pub mod cnv_coverage;
 pub mod fastq;
 pub mod types;
@@ -11,17 +13,19 @@ pub mod vcf;
 
 pub use accum::GenomicsAccum;
 pub use cancer::{
-    compute_hrd_score, compute_hrd_score_with_reference, detect_kataegis, detect_loh,
+    compute_hrd_score, compute_hrd_score_with_reference, compute_msi_with_reference, detect_kataegis, detect_loh,
     estimate_tumor_purity, HrdScore, KataegisLocus, LohChromosome, TumorPurityResult,
 };
-pub use cnv::{parse_cnv_vcf, summarize_cnv, CnvRecord, CnvSummary};
+pub use cnv::{genome_size_from_header, parse_cnv_vcf, summarize_cnv, CnvRecord, CnvSummary};
 pub use cnv_coverage::{
     compute_depth_bins, segment_bins, summarize_coverage_cnv, CnvSegment, CoverageCnvSummary,
     DepthBin,
 };
 pub use fastq::{parse_fastq, FastqSummary};
-pub use types::{ChromDensity, GenomicsSummary, TiTvClass, VariantRecord};
-pub use vcf::parse_vcf;
+pub use prs::{score_vcf, PrsResult, ScoringFile};
+pub use reference::load_reference;
+pub use types::{ChromDensity, GenomicsOptions, GenomicsSummary, Impact, TiTvClass, VariantRecord};
+pub use vcf::{parse_vcf, parse_vcf_with, ParsedVcf, VcfOptions};
 
 pub mod assembly;
 pub mod genotyper;
@@ -49,13 +53,32 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use std::path::Path;
 
-use biomics_core::{parallel_fold, ProgressEvent};
+use biomics_core::{parallel_fold_with, ProgressEvent};
 
 /// Run the full genomics analysis pipeline on a VCF file.
 pub fn analyze_vcf(
     path: &Path,
     progress_tx: Option<&Sender<ProgressEvent>>,
 ) -> Result<GenomicsSummary> {
-    let records = parse_vcf(path)?;
-    parallel_fold::<GenomicsAccum>(&records, "genomics", progress_tx)
+    analyze_vcf_with(path, &GenomicsOptions::default(), progress_tx)
+}
+
+/// [`analyze_vcf`] with explicit thresholds and VCF reading options.
+pub fn analyze_vcf_with(
+    path: &Path,
+    opts: &GenomicsOptions,
+    progress_tx: Option<&Sender<ProgressEvent>>,
+) -> Result<GenomicsSummary> {
+    let parsed = parse_vcf_with(path, &opts.vcf)?;
+    let mut summary = parallel_fold_with(
+        &parsed.records,
+        "genomics",
+        progress_tx,
+        opts.chunk_size,
+        || GenomicsAccum::with_options(opts),
+    )?;
+    summary.n_filtered = parsed.n_filtered;
+    summary.n_non_variant = parsed.n_non_variant;
+    summary.sample = parsed.sample;
+    Ok(summary)
 }

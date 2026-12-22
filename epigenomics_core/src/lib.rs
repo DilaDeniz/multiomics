@@ -2,6 +2,7 @@ pub mod accum;
 pub mod bed;
 pub mod clock;
 pub mod cpg;
+mod horvath_table;
 #[cfg(feature = "longread")]
 pub mod longread;
 pub mod types;
@@ -13,7 +14,7 @@ pub use cpg::detect_cpg_islands;
 #[cfg(feature = "longread")]
 pub use longread::{longread_to_methylation_records, parse_longread_methylation, LongReadMethCall};
 pub use types::{
-    ChromMethylation, CpGIsland, EpigenomicsSummary, MethylationRecord, MethylationRegion,
+    ChromMethylation, CpGIsland, EpigenomicsOptions, EpigenomicsSummary, MethylationRecord, MethylationRegion,
     RegionKind,
 };
 
@@ -21,17 +22,24 @@ use anyhow::Result;
 use crossbeam_channel::Sender;
 use std::path::Path;
 
-use biomics_core::{parallel_fold, ProgressEvent};
+use biomics_core::{parallel_fold_with, ProgressEvent};
 
-/// Run the full epigenomics analysis pipeline on a BED methylation file.
-///
-/// Parses the BED file, distributes records across the rayon thread pool,
-/// and returns a finalized `EpigenomicsSummary` including CpG island detection
-/// and hypermethylated/hypomethylated region lists.
+/// Run the full epigenomics analysis pipeline on a methylation file.
 pub fn analyze_bed(
     path: &Path,
     progress_tx: Option<&Sender<ProgressEvent>>,
 ) -> Result<EpigenomicsSummary> {
+    analyze_bed_with(path, &EpigenomicsOptions::default(), progress_tx)
+}
+
+/// [`analyze_bed`] with explicit thresholds.
+pub fn analyze_bed_with(
+    path: &Path,
+    opts: &EpigenomicsOptions,
+    progress_tx: Option<&Sender<ProgressEvent>>,
+) -> Result<EpigenomicsSummary> {
     let records = parse_bed(path)?;
-    parallel_fold::<EpigenomicsAccum>(&records, "epigenomics", progress_tx)
+    parallel_fold_with(&records, "epigenomics", progress_tx, opts.chunk_size, || {
+        EpigenomicsAccum::with_options(opts)
+    })
 }

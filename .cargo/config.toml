@@ -3,7 +3,8 @@
 # deadlocks when parallel tests all try to use rayon concurrently.
 RUST_TEST_THREADS = "1"
 
-[build]
+# Scoped to x86_64 so that aarch64 / wasm32 builds do not receive an x86-only CPU name.
+[target.'cfg(target_arch = "x86_64")']
 # Default: x86-64-v3 (AVX2) — safe for most modern x86 CPUs and containers.
 # This avoids SIGILL in environments that lack AVX-512 (x86-64-v4).
 #
@@ -24,11 +25,3 @@ rustflags = [
     "-C", "target-cpu=x86-64-v3",
     "-C", "force-frame-pointers=no",
 ]
-
-[profile.release]
-# These mirror the workspace [profile.release] but are set here too for tools
-# invoked outside of cargo (e.g. flamegraph) that read config.toml directly.
-lto            = "fat"
-codegen-units  = 1
-opt-level      = 3
-panic          = "abort"

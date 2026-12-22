@@ -6,7 +6,7 @@ use crate::cosmic::MutationalSignatureResult;
 use crate::prs::PrsResult;
 
 /// Whether a SNP is a transition or transversion, or an indel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TiTvClass {
     /// Purine↔purine or pyrimidine↔pyrimidine substitution.
     Transition,
@@ -14,12 +14,34 @@ pub enum TiTvClass {
     Transversion,
     /// Insertion or deletion.
     Indel,
-    /// Multi-allelic or ambiguous.
+    /// MNV, symbolic allele, breakend or ambiguous.
+    #[default]
     Other,
 }
 
+/// Predicted functional impact (SnpEff / VEP), ordered by severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Impact {
+    Modifier,
+    Low,
+    Moderate,
+    High,
+}
+
+impl Impact {
+    pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        match b {
+            b"HIGH" => Some(Impact::High),
+            b"MODERATE" => Some(Impact::Moderate),
+            b"LOW" => Some(Impact::Low),
+            b"MODIFIER" => Some(Impact::Modifier),
+            _ => None,
+        }
+    }
+}
+
 /// A single parsed variant record, cheaply cloneable.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VariantRecord {
     pub chrom: String,
     pub pos: u64,
@@ -28,10 +50,68 @@ pub struct VariantRecord {
     /// Phred-scaled quality score from QUAL column.
     pub qual: f32,
     pub titv: TiTvClass,
-    /// Allele frequency from INFO/AF field, if present.
+    /// Allele fraction in the analysed sample (FORMAT AF/VAF/AD), or INFO/AF.
     pub af: Option<f32>,
-    /// Gene name from INFO/GENE or ANN field, if present.
+    /// Gene name from INFO/GENE, ANN or CSQ, if present.
     pub gene: Option<String>,
+    /// dbSNP identifier from the ID column.
+    #[serde(default)]
+    pub rsid: Option<String>,
+    /// FILTER was exactly `PASS`.
+    #[serde(default)]
+    pub pass: bool,
+    /// Most severe predicted impact, when the VCF is annotated.
+    #[serde(default)]
+    pub impact: Option<Impact>,
+    /// Called allele indices in the analysed sample (0 = REF).
+    #[serde(default)]
+    pub gt: Option<[Option<u8>; 2]>,
+}
+
+impl VariantRecord {
+    /// The change made by the first sequence ALT allele.
+    #[inline]
+    pub fn change(&self) -> crate::alleles::AlleleChange<'_> {
+        match crate::alleles::primary_alt(self.alt_allele.as_bytes()) {
+            Some((_, alt)) => crate::alleles::classify(self.ref_allele.as_bytes(), alt),
+            None => crate::alleles::AlleleChange::Other,
+        }
+    }
+
+    /// High-confidence call whose annotation, if any, is protein-altering.
+    ///
+    /// Callers such as Mutect2 leave QUAL empty; there FILTER=PASS decides.
+    #[inline]
+    pub fn is_high_impact(&self, min_qual: f32) -> bool {
+        let confident = self.qual > min_qual || (self.qual == 0.0 && self.pass);
+        confident && self.impact.is_none_or(|i| i >= Impact::Moderate)
+    }
+}
+
+/// Run-time settings for the genomics analysis.
+#[derive(Debug, Clone)]
+pub struct GenomicsOptions {
+    pub vcf: crate::vcf::VcfOptions,
+    /// QUAL above which a variant counts as high-confidence.
+    pub high_impact_qual: f64,
+    /// Allele fractions below this are left out of the histogram.
+    pub min_af: f64,
+    /// Upper bound on retained high-impact records (highest QUAL first).
+    pub max_high_impact: usize,
+    /// Records per parallel task; 0 = automatic.
+    pub chunk_size: usize,
+}
+
+impl Default for GenomicsOptions {
+    fn default() -> Self {
+        Self {
+            vcf: Default::default(),
+            high_impact_qual: 30.0,
+            min_af: 0.0,
+            max_high_impact: 10_000,
+            chunk_size: 0,
+        }
+    }
 }
 
 /// Per-chromosome variant counts.
@@ -51,7 +131,8 @@ pub struct GenomicsSummary {
     /// Ratio of transitions to transversions (expected ~2.0–2.1 for WGS).
     pub titv_ratio: f64,
     pub per_chrom: HashMap<String, ChromDensity>,
-    /// Variants with QUAL > 30.
+    /// High-confidence variants (QUAL above threshold, or PASS when the caller
+    /// emits no QUAL) that are not annotated as LOW/MODIFIER impact.
     pub high_impact: Vec<VariantRecord>,
     /// Allele frequency histogram: 20 bins over [0.0, 1.0).
     pub af_histogram: Vec<u64>,
@@ -77,10 +158,10 @@ pub struct GenomicsSummary {
     /// Microsatellite instability score derived from homopolymer indel fraction.
     #[serde(default)]
     pub msi: Option<MsiResult>,
-    /// COSMIC mutational signature analysis from 6-channel SBS spectrum.
+    /// COSMIC mutational signature analysis.
     #[serde(default)]
     pub cosmic_signatures: Option<MutationalSignatureResult>,
-    /// Polygenic risk scores for cancer-relevant GWAS loci.
+    /// Polygenic scores from user-supplied PGS Catalog scoring files.
     #[serde(default)]
     pub prs_scores: Vec<PrsResult>,
     /// Complete variant list, retained in memory for reference-guided analyses
@@ -88,4 +169,20 @@ pub struct GenomicsSummary {
     /// Never serialized — it would bloat the JSON report with the full VCF.
     #[serde(skip)]
     pub all_variants: Vec<VariantRecord>,
+    /// Number of high-impact variants before `high_impact` was capped.
+    #[serde(default)]
+    pub n_high_impact: u64,
+    /// Variants per annotated gene, whatever their impact. Empty when the VCF
+    /// has no gene annotation.
+    #[serde(default)]
+    pub gene_variant_counts: HashMap<String, u64>,
+    /// Records excluded because FILTER named a failed filter.
+    #[serde(default)]
+    pub n_filtered: u64,
+    /// gVCF reference blocks and homozygous-reference genotypes skipped.
+    #[serde(default)]
+    pub n_non_variant: u64,
+    /// Sample column that was analysed.
+    #[serde(default)]
+    pub sample: Option<String>,
 }

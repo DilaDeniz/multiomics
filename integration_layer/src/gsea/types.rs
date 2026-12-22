@@ -9,11 +9,13 @@ pub struct GseaResult {
     pub pathway_id: String,
     /// Human-readable name.
     pub pathway_name: String,
-    /// Enrichment score: maximum-deviation point of the running sum statistic.
+    /// Enrichment score in [−1, 1]: largest deviation of the running sum.
     pub es: f64,
-    /// Normalized enrichment score: ES / mean(|ES_null|).
+    /// ES divided by the mean |ES| of random sets of the same size and sign;
+    /// NaN when no random set reached that sign.
+    #[serde(deserialize_with = "nan_if_null")]
     pub nes: f64,
-    /// Empirical permutation p-value (multilevel adaptive estimate).
+    /// p-value among random sets with an ES of the same sign.
     pub p_value: f64,
     /// Benjamini-Hochberg adjusted p-value.
     pub padj: f64,
@@ -21,9 +23,14 @@ pub struct GseaResult {
     pub n_genes_pathway: usize,
     /// Total number of genes in the ranked list.
     pub n_genes_ranked: usize,
-    /// Leading-edge genes: genes contributing to the ES peak (for positive ES,
-    /// genes appearing before the peak position in the ranked list).
+    /// Members up to the peak (positive ES) or from the trough on (negative ES).
     pub leading_edge: Vec<String>,
-    /// Running sum values at every position in the ranked list (for plotting).
+    /// Running sum at every rank, for plotting. Left out of pipeline reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub running_sum: Vec<f64>,
+}
+
+/// JSON has no NaN: it is written as `null` and must read back as NaN.
+fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(f64::NAN))
 }

@@ -1,14 +1,14 @@
 //! Highly variable gene (HVG) selection.
 //!
-//! Implements the Seurat v3 method (Stuart et al. 2019, Cell 177:1888):
-//! bin genes by mean expression, standardize variance within bins,
-//! and rank by standardized dispersion.
+//! Genes are binned by mean expression and ranked by their variance relative to
+//! the other genes of the bin (the mean–variance binning of Satija et al. 2015,
+//! Nature Biotechnology 33:495).
 
 use ndarray::Array2;
 
 const N_BINS: usize = 20;
 
-/// Select the top `n_top` highly variable genes using the Seurat v3 method.
+/// Select the top `n_top` highly variable genes. Constant genes are never selected.
 ///
 /// Returns the gene indices (column indices into `norm_matrix`) sorted by
 /// descending standardized variance.
@@ -43,7 +43,7 @@ pub fn select_hvg(norm_matrix: &Array2<f32>, n_top: usize) -> Vec<usize> {
     let log_vars: Vec<f64> = variances.iter().map(|&v| (v as f64 + 1e-10).ln()).collect();
 
     let mut bin_log_vars: Vec<Vec<f64>> = vec![Vec::new(); N_BINS];
-    for (g, &b) in bin_of.iter().enumerate() {
+    for (g, &b) in bin_of.iter().enumerate().filter(|(g, _)| variances[*g] > 0.0) {
         bin_log_vars[b].push(log_vars[g]);
     }
 
@@ -73,6 +73,7 @@ pub fn select_hvg(norm_matrix: &Array2<f32>, n_top: usize) -> Vec<usize> {
 
     // Compute standardized variance per gene, clip at 10
     let mut scores: Vec<(usize, f64)> = (0..n_genes)
+        .filter(|&g| variances[g] > 0.0)
         .map(|g| {
             let b = bin_of[g];
             let z = (log_vars[g] - bin_mean[b]) / bin_std[b];

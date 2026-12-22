@@ -2,19 +2,12 @@ use ahash::AHashMap;
 
 use biomics_core::BatchAccum;
 
-use crate::types::{AtacPeak, AtacSummary, ChromPeakStats};
-
-/// Maximum number of top peaks retained per thread during accumulation.
-/// Trimmed to `TOP_PEAKS_FINAL` at finalize time.
-const TOP_PEAKS_ACCUM: usize = 200;
-
-/// Number of top peaks reported in the final summary.
-const TOP_PEAKS_FINAL: usize = 100;
+use crate::types::{AtacOptions, AtacPeak, AtacSummary, ChromPeakStats};
 
 /// Lock-free accumulator for ATAC-seq narrowPeak statistics.
 ///
 /// Uses `AHashMap` for 3–5× faster per-chromosome bookkeeping than `std::HashMap`.
-/// Top-peak tracking uses a bounded vector: we keep up to `TOP_PEAKS_ACCUM` peaks
+/// Top-peak tracking uses a bounded vector: we keep up to `top_n` peaks
 /// and trim only when the vector exceeds that bound, deferring the sort cost to
 /// merge/finalize time.
 pub struct AtacAccum {
@@ -34,14 +27,22 @@ pub struct AtacAccum {
     narrow_peaks: u64,
     /// All signal values (for median computation at finalize time).
     signal_values: Vec<f64>,
+    opts: AtacOptions,
 }
 
 impl Default for AtacAccum {
     #[inline]
     fn default() -> Self {
+        Self::with_options(&AtacOptions::default())
+    }
+}
+
+impl AtacAccum {
+    pub fn with_options(opts: &AtacOptions) -> Self {
         Self {
+            opts: opts.clone(),
             per_chrom: AHashMap::new(),
-            top_peaks: Vec::with_capacity(TOP_PEAKS_ACCUM + 1),
+            top_peaks: Vec::new(),
             top_min_signal: f64::NEG_INFINITY,
             total_peaks: 0,
             signal_sum: 0.0,
@@ -50,11 +51,9 @@ impl Default for AtacAccum {
             signal_values: Vec::new(),
         }
     }
-}
 
-impl AtacAccum {
-    /// Trim `top_peaks` to `TOP_PEAKS_ACCUM` by descending signal value.
-    /// Only called when `top_peaks.len() > TOP_PEAKS_ACCUM`.
+    /// Trim `top_peaks` to `top_n_peaks` by descending signal value.
+    /// Only called when `top_peaks.len() > self.opts.top_n_peaks`.
     #[inline]
     fn trim_top_peaks(&mut self) {
         // Partial sort: place the top-N by signal in the first N slots.
@@ -63,7 +62,7 @@ impl AtacAccum {
                 .partial_cmp(&a.signal_value)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        self.top_peaks.truncate(TOP_PEAKS_ACCUM);
+        self.top_peaks.truncate(self.opts.top_n_peaks);
         self.top_min_signal = self
             .top_peaks
             .last()
@@ -78,6 +77,12 @@ impl BatchAccum for AtacAccum {
 
     #[inline(always)]
     fn process(&mut self, r: &AtacPeak) -> anyhow::Result<()> {
+        // A q-value of -1 means "not computed" and cannot fail the filter.
+        if r.signal_value < self.opts.min_signal
+            || (r.q_value_log10 >= 0.0 && r.q_value_log10 < self.opts.min_qvalue)
+        {
+            return Ok(());
+        }
         let width = r.width();
 
         // Global counters.
@@ -100,10 +105,10 @@ impl BatchAccum for AtacAccum {
         entry.3 += width;
 
         // Top-peak tracking: admit if there is room or if this peak beats the minimum.
-        if self.top_peaks.len() < TOP_PEAKS_ACCUM || r.signal_value > self.top_min_signal {
+        if self.top_peaks.len() < self.opts.top_n_peaks || r.signal_value > self.top_min_signal {
             self.top_peaks.push(r.clone());
             // Trim only when the buffer overflows to avoid O(n) work every record.
-            if self.top_peaks.len() > TOP_PEAKS_ACCUM {
+            if self.top_peaks.len() > self.opts.top_n_peaks {
                 self.trim_top_peaks();
             } else if r.signal_value < self.top_min_signal
                 || self.top_min_signal == f64::NEG_INFINITY
@@ -134,7 +139,7 @@ impl BatchAccum for AtacAccum {
 
         // Merge top-peaks candidate lists, then re-trim.
         self.top_peaks.extend(other.top_peaks);
-        if self.top_peaks.len() > TOP_PEAKS_ACCUM {
+        if self.top_peaks.len() > self.opts.top_n_peaks {
             self.trim_top_peaks();
         }
     }
@@ -207,7 +212,7 @@ impl BatchAccum for AtacAccum {
                 .partial_cmp(&a.signal_value)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        self.top_peaks.truncate(TOP_PEAKS_FINAL);
+        self.top_peaks.truncate(self.opts.top_n_peaks);
 
         Ok(AtacSummary {
             total_peaks: total,
@@ -308,7 +313,7 @@ mod tests {
                 .expect("process");
         }
         let summary = accum.finalize().expect("finalize");
-        assert_eq!(summary.top_peaks.len(), TOP_PEAKS_FINAL);
+        assert_eq!(summary.top_peaks.len(), 100);
         // Highest signal should be first
         assert!(summary.top_peaks[0].signal_value >= summary.top_peaks[1].signal_value);
         // All top peaks should have signal >= the 100th-highest
@@ -319,6 +324,17 @@ mod tests {
             .unwrap_or(0.0);
         // signals were 0..149; top 100 should be 50..149
         assert!((min_top - 50.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn thresholds_filter_peaks_but_keep_missing_qvalues() {
+        let opts = AtacOptions { min_signal: 5.0, min_qvalue: 2.0, ..Default::default() };
+        let mut a = AtacAccum::with_options(&opts);
+        a.process(&make_peak("1", 0, 10, 4.0)).unwrap(); // weak
+        a.process(&make_peak("1", 0, 10, 9.0)).unwrap();
+        a.process(&AtacPeak { q_value_log10: 1.0, ..make_peak("1", 0, 10, 9.0) }).unwrap();
+        a.process(&AtacPeak { q_value_log10: -1.0, ..make_peak("1", 0, 10, 9.0) }).unwrap();
+        assert_eq!(a.finalize().unwrap().total_peaks, 2);
     }
 
     #[test]

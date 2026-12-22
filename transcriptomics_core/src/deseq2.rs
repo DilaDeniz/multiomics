@@ -139,20 +139,22 @@ pub fn estimate_size_factors(counts: &[Vec<f64>], sample_names: &[String]) -> Re
         }
     }
 
-    // Step 1: geometric mean per gene in log-space.
-    // Only include non-zero counts to avoid log(0).
-    // Genes where every sample is zero are excluded from size-factor estimation
-    // (their geometric mean would be 0, making ratios undefined).
+    // Step 1: geometric mean per gene in log-space. A gene with any zero has a
+    // geometric mean of 0 and is left out, as in DESeq2. Sparse matrices without
+    // a single all-positive gene fall back to the "poscounts" estimator.
+    let all_positive = counts.iter().any(|row| row.iter().all(|&c| c > 0.0));
     let geom_means: Vec<f64> = counts
         .iter()
         .map(|row| {
-            let positive_logs: Vec<f64> =
-                row.iter().filter(|&&c| c > 0.0).map(|&c| c.ln()).collect();
-            if positive_logs.is_empty() {
-                0.0 // sentinel: excluded below
+            if all_positive && row.iter().any(|&c| c <= 0.0) {
+                return 0.0; // sentinel: excluded below
+            }
+            // poscounts divides by the number of samples, not of positive counts.
+            let sum_log: f64 = row.iter().filter(|&&c| c > 0.0).map(|c| c.ln()).sum();
+            if row.iter().any(|&c| c > 0.0) {
+                (sum_log / n_samples as f64).exp()
             } else {
-                let mean_log = positive_logs.iter().sum::<f64>() / positive_logs.len() as f64;
-                mean_log.exp()
+                0.0
             }
         })
         .collect();
@@ -164,7 +166,7 @@ pub fn estimate_size_factors(counts: &[Vec<f64>], sample_names: &[String]) -> Re
         let mut ratios: Vec<f64> = counts
             .iter()
             .zip(geom_means.iter())
-            .filter(|(_, &mu)| mu > 0.0)
+            .filter(|(row, &mu)| mu > 0.0 && row[j] > 0.0)
             .map(|(row, &mu)| row[j] / mu)
             .collect();
 

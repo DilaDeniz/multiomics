@@ -13,8 +13,8 @@
 
 use std::path::Path;
 
-use genomics_core::cosmic::compute_mutational_signatures_with_reference;
-use genomics_core::parse_vcf;
+use genomics_core::cosmic::compute_mutational_signatures_with_context;
+use genomics_core::{load_reference, parse_vcf};
 
 /// Locate a fixture relative to the workspace root regardless of the crate the
 /// test binary is launched from.
@@ -35,8 +35,8 @@ fn recovers_known_sbs4_ground_truth_from_synthetic_sample() {
         variants.len()
     );
 
-    let result = compute_mutational_signatures_with_reference(&variants, &fa)
-        .expect("reference-guided COSMIC analysis");
+    let reference = load_reference(&fa, &variants).expect("reference matches the VCF");
+    let result = compute_mutational_signatures_with_context(&variants, &reference);
 
     // The reference-guided path must have been taken.
     assert_eq!(result.method, "96-channel NNLS (COSMIC v3.3)");

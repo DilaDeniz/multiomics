@@ -72,6 +72,60 @@ pub struct MofaResult {
     pub elbo: f64,
 }
 
+/// One modality in a [`MofaSummary`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MofaView {
+    pub name: String,
+    pub features: Vec<String>,
+    /// Fraction of this modality's variance explained by each factor.
+    pub r2_per_factor: Vec<f64>,
+    /// `loadings[feature][factor]`.
+    pub loadings: Vec<Vec<f64>>,
+}
+
+/// Report-sized result of the gene-level joint factor analysis.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MofaSummary {
+    pub n_genes: usize,
+    pub n_iter: usize,
+    pub views: Vec<MofaView>,
+    /// Per factor, the ten genes with the largest absolute score.
+    pub top_genes: Vec<Vec<(String, f64)>>,
+}
+
+impl MofaSummary {
+    pub(crate) fn new(
+        genes: &[String],
+        views: &[crate::correlation::GeneView],
+        r: MofaResult,
+    ) -> Self {
+        let n_factors = r.scores.first().map_or(0, Vec::len);
+        let top_genes = (0..n_factors)
+            .map(|k| {
+                let mut order: Vec<usize> = (0..genes.len()).collect();
+                order.sort_by(|&a, &b| r.scores[b][k].abs().total_cmp(&r.scores[a][k].abs()));
+                order.iter().take(10).map(|&i| (genes[i].clone(), r.scores[i][k])).collect()
+            })
+            .collect();
+        Self {
+            n_genes: genes.len(),
+            n_iter: r.n_iter,
+            views: views
+                .iter()
+                .zip(r.r2_per_modality_factor)
+                .zip(r.loadings)
+                .map(|((v, r2_per_factor), loadings)| MofaView {
+                    name: v.name.to_string(),
+                    features: v.features.iter().map(|f| f.to_string()).collect(),
+                    r2_per_factor,
+                    loadings,
+                })
+                .collect(),
+            top_genes,
+        }
+    }
+}
+
 /// Run MOFA+ on a set of modality matrices.
 ///
 /// # Arguments
@@ -98,6 +152,10 @@ pub fn run_mofa(views: &[(&str, &Array2<f64>)], cfg: &MofaConfig) -> anyhow::Res
                 n_samples
             );
         }
+    }
+
+    if n_samples < 2 {
+        anyhow::bail!("run_mofa: at least two samples are needed, got {n_samples}");
     }
 
     let k = cfg.n_factors.min(n_samples - 1).max(1);

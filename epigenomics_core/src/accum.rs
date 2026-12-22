@@ -1,10 +1,10 @@
 use ahash::AHashMap;
 
-use biomics_core::BatchAccum;
+use biomics_core::{normalize_chrom, BatchAccum};
 
 use crate::cpg::detect_cpg_islands;
 use crate::types::{
-    ChromMethylation, EpigenomicsSummary, MethylationRecord, MethylationRegion, RegionKind,
+    ChromMethylation, EpigenomicsOptions, EpigenomicsSummary, MethylationRecord, MethylationRegion, RegionKind,
 };
 
 /// Lock-free accumulator for methylation statistics.
@@ -18,12 +18,20 @@ pub struct EpigenomicsAccum {
     pub chrom_sites: AHashMap<String, Vec<(u64, u64, f64)>>,
     /// Per-gene methylation values for paradox detection (populated from BED col4 gene names).
     pub gene_sites: AHashMap<String, Vec<f64>>,
+    opts: EpigenomicsOptions,
 }
 
 impl Default for EpigenomicsAccum {
     #[inline]
     fn default() -> Self {
+        Self::with_options(&EpigenomicsOptions::default())
+    }
+}
+
+impl EpigenomicsAccum {
+    pub fn with_options(opts: &EpigenomicsOptions) -> Self {
         Self {
+            opts: opts.clone(),
             total_sites: 0,
             sum_methylation: 0.0,
             per_chrom: AHashMap::new(),
@@ -96,27 +104,32 @@ impl BatchAccum for EpigenomicsAccum {
             };
         }
 
-        // Sort each chromosome's sites by start position for CpG island detection
+        // Sort by position and merge the two strands of each CpG.
         for sites in self.chrom_sites.values_mut() {
             sites.sort_unstable_by_key(|s| s.0);
+            merge_strands(sites);
         }
+        // Hash-map order would make reports differ between runs.
+        let mut chroms: Vec<&String> = self.chrom_sites.keys().collect();
+        chroms.sort_unstable();
 
         let mut cpg_islands = Vec::new();
-        for (chrom, sites) in &self.chrom_sites {
-            cpg_islands.extend(detect_cpg_islands(chrom, sites, 200, 50));
-        }
-
         let mut hypermethylated = Vec::new();
         let mut hypomethylated = Vec::new();
-
-        for (chrom, sites) in &self.chrom_sites {
-            for region in sliding_window_regions(chrom, sites, 5) {
-                if region.mean_methylation > 80.0 {
-                    hypermethylated.push(region);
-                } else if region.mean_methylation < 20.0 {
-                    hypomethylated.push(region);
-                }
-            }
+        for chrom in chroms {
+            let sites = &self.chrom_sites[chrom];
+            cpg_islands.extend(detect_cpg_islands(
+                chrom,
+                sites,
+                self.opts.cpg_island_min_len,
+                self.opts.cpg_island_min_cpoe,
+            ));
+            hypermethylated.extend(extreme_regions(chrom, sites, RegionKind::Hypermethylated, |m| {
+                m > self.opts.hypermeth_threshold
+            }));
+            hypomethylated.extend(extreme_regions(chrom, sites, RegionKind::Hypomethylated, |m| {
+                m < self.opts.hypometh_threshold
+            }));
         }
 
         // Compute mean methylation per gene from accumulated site values.
@@ -133,17 +146,20 @@ impl BatchAccum for EpigenomicsAccum {
             })
             .collect();
 
-        // Collect all sites for Horvath epigenetic age clock computation.
-        let all_sites: Vec<(String, u64, u64, f64)> = self
+        let by_name: AHashMap<&str, &Vec<(u64, u64, f64)>> = self
             .chrom_sites
             .iter()
-            .flat_map(|(chrom, sites)| {
-                sites
-                    .iter()
-                    .map(move |(start, end, meth)| (chrom.clone(), *start, *end, *meth))
-            })
+            .map(|(c, s)| (normalize_chrom(c), s))
             .collect();
-        let methylation_age = crate::clock::compute_methylation_age(&all_sites, None);
+        let methylation_age = crate::clock::compute_methylation_age(
+            |chrom, pos| {
+                let sites = by_name.get(chrom)?;
+                // Reads on the minus strand report the G, one base further.
+                let i = sites.partition_point(|s| s.0 < pos);
+                sites.get(i).filter(|s| s.0 <= pos + 1).map(|s| s.2)
+            },
+            self.opts.chronological_age,
+        );
 
         Ok(EpigenomicsSummary {
             total_sites: self.total_sites,
@@ -158,33 +174,89 @@ impl BatchAccum for EpigenomicsAccum {
     }
 }
 
-/// Group consecutive sites into regions using a sliding window of `window_size` sites.
-#[inline]
-fn sliding_window_regions(
+/// Collapse records of the same CpG: the C of the plus strand at `p` and the C
+/// of the minus strand at `p + 1`, as reported by strand-specific callers.
+/// `sites` must be sorted by start.
+fn merge_strands(sites: &mut Vec<(u64, u64, f64)>) {
+    let mut n_merged = 1u32;
+    sites.dedup_by(|next, kept| {
+        if next.0 > kept.0 + 1 {
+            n_merged = 1;
+            return false;
+        }
+        n_merged += 1;
+        kept.2 += (next.2 - kept.2) / f64::from(n_merged);
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+}
+
+/// Sites per window when looking for extreme methylation.
+const REGION_WINDOW: usize = 5;
+/// Neighbouring sites further apart than this never share a region.
+const REGION_MAX_GAP: u64 = 1000;
+
+/// Maximal regions built from overlapping windows of five neighbouring sites
+/// whose mean methylation satisfies `extreme`.
+fn extreme_regions(
     chrom: &str,
     sites: &[(u64, u64, f64)],
-    window_size: usize,
+    kind: RegionKind,
+    extreme: impl Fn(f64) -> bool,
 ) -> Vec<MethylationRegion> {
-    if sites.len() < window_size {
-        return Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, w) in sites.windows(REGION_WINDOW).enumerate() {
+        let mean = w.iter().map(|s| s.2).sum::<f64>() / REGION_WINDOW as f64;
+        if !extreme(mean) || w.windows(2).any(|p| p[1].0 - p[0].0 > REGION_MAX_GAP) {
+            continue;
+        }
+        let end = i + REGION_WINDOW;
+        match spans.last_mut() {
+            Some(last) if i < last.1 => last.1 = end,
+            _ => spans.push((i, end)),
+        }
     }
-    let mut regions = Vec::with_capacity(sites.len() - window_size + 1);
-    for window in sites.windows(window_size) {
-        let start = window[0].0;
-        let end = window[window.len() - 1].1;
-        let mean = window.iter().map(|s| s.2).sum::<f64>() / window.len() as f64;
-        let kind = if mean > 80.0 {
-            RegionKind::Hypermethylated
-        } else {
-            RegionKind::Hypomethylated
-        };
-        regions.push(MethylationRegion {
-            chrom: chrom.to_string(),
-            start,
-            end,
-            mean_methylation: mean,
-            kind,
-        });
+    spans
+        .into_iter()
+        .map(|(a, b)| {
+            let s = &sites[a..b];
+            MethylationRegion {
+                chrom: chrom.to_string(),
+                start: s[0].0,
+                end: s[s.len() - 1].1,
+                mean_methylation: s.iter().map(|x| x.2).sum::<f64>() / s.len() as f64,
+                kind: kind.clone(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strands_of_one_cpg_are_averaged() {
+        let mut s = vec![(10, 11, 80.0), (11, 12, 60.0), (20, 21, 5.0), (31, 32, 7.0)];
+        merge_strands(&mut s);
+        assert_eq!(s, vec![(10, 12, 70.0), (20, 21, 5.0), (31, 32, 7.0)]);
     }
-    regions
+
+    #[test]
+    fn overlapping_windows_form_one_region() {
+        let mut s: Vec<(u64, u64, f64)> = (0..20).map(|i| (i * 100, i * 100 + 2, 95.0)).collect();
+        // A second block, too far away to be part of the first.
+        s.extend((0..5).map(|i| (900_000 + i * 100, 900_002 + i * 100, 90.0)));
+        let r = extreme_regions("1", &s, RegionKind::Hypermethylated, |m| m > 80.0);
+        assert_eq!(r.len(), 2, "each block is one region, not one per window");
+        assert_eq!((r[0].start, r[0].end), (0, 1902));
+        assert!((r[1].mean_methylation - 90.0).abs() < 1e-9);
+        assert!(extreme_regions("1", &s, RegionKind::Hypomethylated, |m| m < 20.0).is_empty());
+    }
+
+    #[test]
+    fn isolated_sites_do_not_form_a_region() {
+        let s: Vec<(u64, u64, f64)> = (0..5).map(|i| (i * 50_000, i * 50_000 + 2, 95.0)).collect();
+        assert!(extreme_regions("1", &s, RegionKind::Hypermethylated, |m| m > 80.0).is_empty());
+    }
 }

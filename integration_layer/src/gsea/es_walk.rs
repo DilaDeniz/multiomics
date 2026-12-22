@@ -1,68 +1,76 @@
-//! Weighted Kolmogorov-Smirnov enrichment score walk.
+//! Weighted Kolmogorov–Smirnov enrichment score.
 //!
-//! Unchanged from Subramanian et al. 2005, PNAS 102(43):15545-15550.
-//! <https://doi.org/10.1073/pnas.0506580102>
+//! Subramanian et al. 2005, PNAS 102(43):15545–15550, with exponent p = 1:
+//! walking down the ranked list, a gene of the set adds `|metric| / N_R` and any
+//! other gene subtracts `1 / (N − N_H)`. The score is the largest deviation from
+//! zero and therefore lies in [−1, 1].
 
-/// Compute the enrichment score and the full running-sum trace for one gene set.
+/// Enrichment score of a gene set given the sorted positions of its members.
 ///
-/// Returns `(es, running_sum, peak_index)` where `peak_index` is the position of
-/// the maximum absolute deviation in the running sum.
-///
-/// `is_hit[i]` is `true` iff ranked gene `i` belongs to the pathway.
-/// `n_hits` is the number of hits (pre-computed for efficiency).
-pub fn compute_es(is_hit: &[bool], n_hits: usize) -> (f64, Vec<f64>, usize) {
-    let n = is_hit.len();
-    let n_miss = n - n_hits;
-
-    if n_hits == 0 || n_miss == 0 {
-        let rs = vec![0.0; n];
-        return (0.0, rs, 0);
+/// `weights[i]` is `|metric|` of the gene at rank `i`. Returns the score and the
+/// rank at which it is reached. Costs O(set size), not O(ranked list).
+pub fn enrichment_score(weights: &[f64], hits: &[u32]) -> (f64, usize) {
+    let (top, bottom) = deviations(weights, hits);
+    if top.0 >= -bottom.0 {
+        top
+    } else {
+        bottom
     }
-
-    let hit_inc = ((n_miss as f64) / (n_hits as f64)).sqrt();
-    let miss_dec = ((n_hits as f64) / (n_miss as f64)).sqrt();
-
-    let mut running = 0.0_f64;
-    let mut peak_val = 0.0_f64;
-    let mut peak_idx = 0_usize;
-    let mut rs = Vec::with_capacity(n);
-
-    for (i, &hit) in is_hit.iter().enumerate() {
-        if hit {
-            running += hit_inc;
-        } else {
-            running -= miss_dec;
-        }
-        rs.push(running);
-
-        if running.abs() > peak_val.abs() {
-            peak_val = running;
-            peak_idx = i;
-        }
-    }
-
-    (peak_val, rs, peak_idx)
 }
 
-/// Sample `k` unique indices from `[0, n)` using partial Fisher-Yates driven by
-/// xorshift64.  The same sequence is always produced for the same `seed`.
-pub fn xorshift_sample(n: usize, k: usize, seed: u64) -> Vec<usize> {
-    let mut state = if seed == 0 { 1 } else { seed };
+/// Largest positive deviation only. The multilevel sampler works on this.
+pub(crate) fn positive_score(weights: &[f64], hits: &[u32]) -> f64 {
+    deviations(weights, hits).0 .0
+}
 
-    let xorshift = |s: &mut u64| -> u64 {
-        *s ^= *s << 13;
-        *s ^= *s >> 7;
-        *s ^= *s << 17;
-        *s
-    };
-
-    let mut indices: Vec<usize> = (0..n).collect();
-    for i in 0..k {
-        let rand_val = xorshift(&mut state);
-        let j = i + (rand_val as usize % (n - i));
-        indices.swap(i, j);
+fn deviations(weights: &[f64], hits: &[u32]) -> ((f64, usize), (f64, usize)) {
+    let n = weights.len();
+    let k = hits.len();
+    if k == 0 || k >= n {
+        return ((0.0, 0), (0.0, 0));
     }
-    indices[..k].to_vec()
+    let total: f64 = hits.iter().map(|&h| weights[h as usize]).sum();
+    let miss = 1.0 / (n - k) as f64;
+    let (mut top, mut bottom) = ((0.0f64, 0usize), (0.0f64, 0usize));
+    let mut sum = 0.0;
+    for (i, &h) in hits.iter().enumerate() {
+        let h = h as usize;
+        let misses = (h - i) as f64 * miss;
+        // The walk is lowest just before a hit and highest right after one.
+        let before = sum - misses;
+        if before < bottom.0 {
+            bottom = (before, h.saturating_sub(1));
+        }
+        // With all-zero weights every member counts the same.
+        sum += if total > 0.0 { weights[h] / total } else { 1.0 / k as f64 };
+        let after = sum - misses;
+        if after > top.0 {
+            top = (after, h);
+        }
+    }
+    (top, bottom)
+}
+
+/// Running sum at every rank, for enrichment plots.
+pub fn running_sum(weights: &[f64], hits: &[u32]) -> Vec<f64> {
+    let (n, k) = (weights.len(), hits.len());
+    if k == 0 || k >= n {
+        return vec![0.0; n];
+    }
+    let total: f64 = hits.iter().map(|&h| weights[h as usize]).sum();
+    let miss = 1.0 / (n - k) as f64;
+    let mut next = hits.iter().peekable();
+    let mut sum = 0.0;
+    (0..n)
+        .map(|i| {
+            if next.next_if(|&&h| h as usize == i).is_some() {
+                sum += if total > 0.0 { weights[i] / total } else { 1.0 / k as f64 };
+            } else {
+                sum -= miss;
+            }
+            sum
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -70,19 +78,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn perfect_top_pathway_has_positive_es() {
-        let n = 100_usize;
-        let k = 10_usize;
-        let is_hit: Vec<bool> = (0..n).map(|i| i < k).collect();
-        let (es, rs, _) = compute_es(&is_hit, k);
-        assert!(es > 0.5, "expected ES > 0.5, got {es}");
-        assert_eq!(rs.len(), n);
+    fn extreme_sets_reach_plus_and_minus_one() {
+        let w: Vec<f64> = (0..100i32).map(|i| f64::from((50 - i).abs())).collect();
+        let (es, peak) = enrichment_score(&w, &[0, 1, 2, 3]);
+        assert!((es - 1.0).abs() < 1e-12);
+        assert_eq!(peak, 3);
+        let (es, peak) = enrichment_score(&w, &[96, 97, 98, 99]);
+        assert!((es + 1.0).abs() < 1e-12);
+        assert_eq!(peak, 95);
     }
 
     #[test]
-    fn all_miss_pathway_returns_zero() {
-        let is_hit = vec![false; 50];
-        let (es, _, _) = compute_es(&is_hit, 0);
-        assert_eq!(es, 0.0);
+    fn matches_a_hand_computed_walk() {
+        // Metric 4 3 2 1 0, members at ranks 0 and 3: N_R = 5, miss = 1/3.
+        let w = [4.0, 3.0, 2.0, 1.0, 0.0];
+        let rs = running_sum(&w, &[0, 3]);
+        let want = [0.8, 0.8 - 1.0 / 3.0, 0.8 - 2.0 / 3.0, 1.0 - 2.0 / 3.0, 0.0];
+        for (a, b) in rs.iter().zip(want) {
+            assert!((a - b).abs() < 1e-12, "{rs:?}");
+        }
+        assert!((enrichment_score(&w, &[0, 3]).0 - 0.8).abs() < 1e-12);
+    }
+
+    #[test]
+    fn score_equals_the_extreme_of_the_running_sum() {
+        let w: Vec<f64> = (0..200).map(|i| ((i * 37) % 101) as f64 / 10.0).collect();
+        for step in 3..40u32 {
+            let hits: Vec<u32> = (0..200).filter(|i| (i * i + step) % step < 2).collect();
+            let rs = running_sum(&w, &hits);
+            let peak = rs.iter().fold(0.0, |a: f64, b| a.max(b.abs()));
+            let (es, at) = enrichment_score(&w, &hits);
+            assert!((es.abs() - peak).abs() < 1e-9, "step {step}: {es} {peak}");
+            assert!((rs[at] - es).abs() < 1e-9);
+        }
     }
 }

@@ -1,14 +1,12 @@
-//! Mutect2-style somatic tumor/normal variant calling.
+//! MuTect-style somatic tumor/normal variant calling.
 //!
 //! Compares tumor and matched-normal pileups to detect somatic mutations using
-//! a log-odds (LOD) scoring model adapted from Mutect2 (McKenna et al. 2010,
-//! extended in Shiraishi et al. 2013). Strand-bias filtering is applied via a
+//! a log-odds (LOD) scoring model adapted from MuTect. Strand-bias filtering is applied via a
 //! chi-squared approximation of Fisher's exact test.
 //!
 //! # References
-//! * McKenna et al. (2010) The Genome Analysis Toolkit. Genome Research 20:1297–1303.
-//! * Shiraishi et al. (2013) An empirical Bayesian framework for somatic mutation
-//!   detection from cancer genome sequencing data. Nucleic Acids Research 41(7):e89.
+//! * Cibulskis et al. (2013) Sensitive detection of somatic point mutations in
+//!   impure and heterogeneous cancer samples. Nature Biotechnology 31:213–219.
 
 use ahash::AHashMap;
 use anyhow::{Context, Result};
@@ -97,26 +95,30 @@ impl PositionCounts {
 
 /// Call somatic variants by comparing tumor vs normal pileups.
 ///
-/// Uses the Mutect2 log-odds scoring model (McKenna et al. 2010, extended
-/// Shiraishi et al. 2013):
+/// Uses log-odds scores in the style of MuTect (Cibulskis et al. 2013, Nature
+/// Biotechnology 31:213), in natural-log units:
 /// ```text
 ///   LOD_tumor  = log(AF_t / error_rate) × alt_t  +  log((1-AF_t)/(1-error_rate)) × ref_t
-///   LOD_normal = log(0.5 / error_rate) × alt_n  (germline het would give AF≈0.5)
-///   Call somatic if LOD_tumor > min_tumor_lod AND LOD_normal < max_normal_lod
+///   LOD_normal = log(0.5 / error_rate) × alt_n  +  log(0.5 / (1-error_rate)) × ref_n
+///   Call somatic if LOD_tumor > min_tumor_lod AND LOD_normal < -min_normal_lod
 /// ```
+///
+/// Pileups from [`build_pileup`] carry no reference base; the most common base
+/// of the normal sample takes its place.
 ///
 /// # Arguments
 /// * `tumor_pileup`   — from `build_pileup()` on the tumor BAM
 /// * `normal_pileup`  — from `build_pileup()` on the normal BAM
 /// * `min_tumor_lod`  — minimum log-odds in tumor (Mutect2 default: 6.3)
-/// * `max_normal_lod` — maximum log-odds in normal (default: 2.2)
+/// * `min_normal_lod` — how strongly the normal must speak against a germline
+///   variant (default: 2.2)
 /// * `min_tumor_af`   — minimum allele frequency in tumor (default: 0.1)
 /// * `min_depth`      — minimum depth in both tumor and normal (default: 8)
 pub fn call_somatic_variants(
     tumor_pileup: &[PileupColumn],
     normal_pileup: &[PileupColumn],
     min_tumor_lod: f64,
-    max_normal_lod: f64,
+    min_normal_lod: f64,
     min_tumor_af: f64,
     min_depth: u32,
 ) -> Vec<SomaticCall> {
@@ -130,8 +132,20 @@ pub fn call_somatic_variants(
     let mut calls = Vec::new();
 
     for tcol in tumor_pileup {
+        // No normal coverage: germline and somatic cannot be told apart.
+        let Some(ncol) = normal_map.get(&(tcol.chrom.as_str(), tcol.pos)) else {
+            continue;
+        };
+        let ref_base = match acgt_index(tcol.ref_base.to_ascii_uppercase()) {
+            Some(_) => tcol.ref_base.to_ascii_uppercase(),
+            None => match majority_base(ncol) {
+                Some(b) => b,
+                None => continue,
+            },
+        };
+
         // ── 1. Find the most common non-ref ALT base in the tumor ────────────
-        let (alt_base, tumor_counts) = match best_alt(tcol) {
+        let (alt_base, tumor_counts) = match best_alt(tcol, ref_base) {
             Some(v) => v,
             None => continue,
         };
@@ -146,11 +160,8 @@ pub fn call_somatic_variants(
             continue;
         }
 
-        // ── 2. Lookup normal counts at the same position ─────────────────────
-        let normal_counts = match normal_map.get(&(tcol.chrom.as_str(), tcol.pos)) {
-            Some(ncol) => count_bases(ncol, tcol.ref_base, alt_base),
-            None => continue, // no normal coverage — skip
-        };
+        // ── 2. Normal counts at the same position ────────────────────────────
+        let normal_counts = count_bases(ncol, ref_base, alt_base);
 
         let normal_depth = normal_counts.total();
         if normal_depth < min_depth {
@@ -163,7 +174,7 @@ pub fn call_somatic_variants(
 
         // ── 4. LOD scoring ───────────────────────────────────────────────────
         let lod_tumor = lod_tumor(tumor_counts.alt_count(), tumor_counts.ref_count(), tumor_af);
-        let lod_normal = lod_normal(normal_counts.alt_count());
+        let lod_normal = lod_normal(normal_counts.alt_count(), normal_counts.ref_count());
 
         // ── 5. Collect filters ───────────────────────────────────────────────
         let mut filters: Vec<&'static str> = Vec::new();
@@ -174,8 +185,11 @@ pub fn call_somatic_variants(
         if lod_tumor < min_tumor_lod {
             filters.push("tumor_lod");
         }
-        if lod_normal > max_normal_lod {
+        if lod_normal > -min_normal_lod {
             filters.push("normal_lod");
+        }
+        if normal_counts.alt_count() >= 2 && normal_af >= 0.03 {
+            filters.push("alt_in_normal");
         }
         if strand_biased(&tumor_counts) {
             filters.push("strand_bias");
@@ -191,7 +205,7 @@ pub fn call_somatic_variants(
         calls.push(SomaticCall {
             chrom: tcol.chrom.clone(),
             pos: tcol.pos,
-            ref_base: tcol.ref_base,
+            ref_base,
             alt_base,
             tumor_af,
             normal_af,
@@ -216,7 +230,7 @@ pub fn call_somatic_from_bams(
     min_base_qual: u8,
     min_mapq: u8,
     min_tumor_lod: f64,
-    max_normal_lod: f64,
+    min_normal_lod: f64,
     min_tumor_af: f64,
     min_depth: u32,
 ) -> Result<Vec<SomaticCall>> {
@@ -228,7 +242,7 @@ pub fn call_somatic_from_bams(
         &tumor_pileup,
         &normal_pileup,
         min_tumor_lod,
-        max_normal_lod,
+        min_normal_lod,
         min_tumor_af,
         min_depth,
     ))
@@ -326,11 +340,22 @@ fn count_bases(col: &PileupColumn, ref_base: u8, alt_base: u8) -> PositionCounts
     counts
 }
 
+/// Most common base of a column; `None` on a tie or without bases.
+fn majority_base(col: &PileupColumn) -> Option<u8> {
+    let mut counts = [0u32; 4];
+    for i in col.bases.iter().filter_map(|b| acgt_index(b.base.to_ascii_uppercase())) {
+        counts[i] += 1;
+    }
+    let max = *counts.iter().max()?;
+    let mut best = (0..4).filter(|&i| counts[i] == max && max > 0);
+    let first = best.next()?;
+    best.next().is_none().then(|| b"ACGT"[first])
+}
+
 /// Find the most common non-ref base (with count >= 2) and return its counts.
 ///
 /// Returns `None` if no alt base passes the minimum count threshold.
-fn best_alt(col: &PileupColumn) -> Option<(u8, PositionCounts)> {
-    let ref_up = col.ref_base.to_ascii_uppercase();
+fn best_alt(col: &PileupColumn, ref_up: u8) -> Option<(u8, PositionCounts)> {
     let bases: &[u8] = b"ACGT";
 
     // Count each base.
@@ -363,12 +388,10 @@ fn lod_tumor(alt_count: u32, ref_count: u32, af: f64) -> f64 {
     lod_alt + lod_ref
 }
 
-/// LOD score for normal germline hypothesis: log(0.5 / error_rate) × alt_n.
-///
-/// A germline het would have AF ≈ 0.5; high LOD here means the normal is likely
-/// a carrier and the mutation is NOT somatic.
-fn lod_normal(alt_count: u32) -> f64 {
-    (0.5_f64 / ERROR_RATE).ln() * alt_count as f64
+/// Log-likelihood ratio of a germline heterozygote over homozygous reference
+/// in the normal sample. Negative values speak against a germline variant.
+fn lod_normal(alt_count: u32, ref_count: u32) -> f64 {
+    (0.5 / ERROR_RATE).ln() * alt_count as f64 + (0.5 / (1.0 - ERROR_RATE)).ln() * ref_count as f64
 }
 
 /// Chi-squared approximation of Fisher's exact test for strand bias.
@@ -508,7 +531,7 @@ mod tests {
             &tumor_pileup,
             &normal_pileup,
             6.3, // min_tumor_lod (Mutect2 default)
-            2.2, // max_normal_lod
+            2.2, // min_normal_lod
             0.1, // min_tumor_af
             8,   // min_depth
         );
@@ -637,7 +660,8 @@ mod tests {
 
     #[test]
     fn lod_normal_zero_alt_is_zero() {
-        assert_eq!(lod_normal(0), 0.0);
+        assert_eq!(lod_normal(0, 0), 0.0);
+        assert!(lod_normal(0, 30) < -2.2 && lod_normal(15, 15) > 2.2);
     }
 
     #[test]
@@ -695,5 +719,46 @@ mod tests {
         assert_eq!(is_transition(b'C', b'A'), Some(false)); // Tv
         assert_eq!(is_transition(b'G', b'T'), Some(false)); // Tv
         assert_eq!(is_transition(b'A', b'A'), None); // same base
+    }
+
+    fn write_bam(name: &str, alt_reads: usize) -> std::path::PathBuf {
+        use noodles_sam::{self as sam, alignment::io::Write as _};
+        let mut text = String::from("@SQ\tSN:chr1\tLN:1000\n");
+        for i in 0..40 {
+            let base = if i < alt_reads { 'T' } else { 'C' };
+            let flag = if i % 2 == 0 { 0 } else { 16 };
+            text += &format!("r{i}\t{flag}\tchr1\t101\t60\t9M\t*\t0\t0\tACGA{base}GTAC\tIIIIIIIII\n");
+        }
+        let mut reader = sam::io::Reader::new(text.as_bytes());
+        let header = reader.read_header().unwrap();
+        let path = std::env::temp_dir().join(format!("multiomics_{name}_{}.bam", std::process::id()));
+        let mut out = noodles_bam::io::writer::Builder.build_from_path(&path).unwrap();
+        out.write_header(&header).unwrap();
+        for r in reader.record_bufs(&header) {
+            out.write_alignment_record(&header, &r.unwrap()).unwrap();
+        }
+        out.try_finish().unwrap();
+        path
+    }
+
+    /// A BAM pileup has no reference base; the normal sample supplies it.
+    #[test]
+    fn bam_files_give_the_mutation_and_nothing_else() {
+        let run = |normal_alt: usize| {
+            let (t, n) = (write_bam("tumor", 12), write_bam("normal", normal_alt));
+            let calls = call_somatic_from_bams(&t, &n, 13, 20, 6.3, 2.2, 0.1, 8).unwrap();
+            std::fs::remove_file(t).unwrap();
+            std::fs::remove_file(n).unwrap();
+            calls
+        };
+        let calls = run(0);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let c = &calls[0];
+        assert_eq!((c.pos, c.ref_base, c.alt_base, c.pass), (104, b'C', b'T', true));
+        assert!((c.tumor_af - 0.3).abs() < 1e-9);
+        // One stray read in the normal is a sequencing error, half of them a
+        // germline variant.
+        assert!(run(1)[0].pass);
+        assert!(!run(18)[0].pass);
     }
 }

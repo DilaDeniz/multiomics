@@ -1,16 +1,22 @@
 pub mod accum;
+pub mod chrom;
 pub mod fold;
 pub mod format;
 pub mod hll;
+pub mod input;
 pub mod parse;
+pub mod pca;
 pub mod statistics;
 pub mod stats;
 pub mod types;
 
 pub use accum::BatchAccum;
-pub use fold::{parallel_fold, streaming_fold, ProgressEvent, BATCH_SIZE, DEFAULT_CHUNK};
+pub use chrom::normalize_chrom;
+pub use fold::{parallel_fold, parallel_fold_with, streaming_fold, ProgressEvent, BATCH_SIZE, DEFAULT_CHUNK};
 pub use format::{fmt_f64, fmt_u64};
 pub use hll::HyperLogLog;
+pub use input::{open_input, read_head, InputData};
 pub use parse::InfoMultiParser;
+pub use pca::{pca, Pca};
 pub use statistics::{benjamini_hochberg, hypergeometric_pvalue, spearman_r, welch_t_test};
 pub use types::ModalityLabel;

@@ -314,11 +314,12 @@ pub fn call_variants(pileup: &[PileupColumn], min_depth: u32, min_qual: f32) -> 
             }
         }
 
-        let ref_idx = base_index(col.ref_base);
+        // Without a reference base every position would look like a variant.
+        let Some(ref_idx) = base_index(col.ref_base) else { continue };
 
         // Find the most frequent non-ref base.
         let alt_idx = (0..4)
-            .filter(|&i| Some(i) != ref_idx)
+            .filter(|&i| i != ref_idx)
             .max_by_key(|&i| counts[i]);
 
         let alt_idx = match alt_idx {
@@ -422,25 +423,38 @@ pub fn genotype_likelihoods(bases: &[PileupBase], ref_base: u8, alt_base: u8) ->
     (ln_hom_ref, ln_het, ln_hom_alt)
 }
 
-/// Convenience wrapper: build a pileup from a BAM file then call variants.
+/// Call germline variants of a BAM file against a reference FASTA.
 ///
 /// Uses default filter thresholds: `min_base_qual = 13`, `min_mapq = 20`,
 /// `max_depth = 8000`.
 pub fn call_variants_from_bam(
     bam_path: &std::path::Path,
+    reference: &std::path::Path,
     min_depth: u32,
     min_qual: f32,
     min_base_qual: u8,
     min_mapq: u8,
 ) -> Result<Vec<GenotypeCall>> {
-    let pileup = build_pileup(bam_path, min_base_qual, min_mapq, 8000)?;
+    let mut pileup = build_pileup(bam_path, min_base_qual, min_mapq, 8000)?;
+    let fasta = biomics_core::open_input(reference)?;
+    let seqs = crate::reference::parse_chromosomes(&fasta, pileup.iter().map(|c| c.chrom.as_str()));
+    anyhow::ensure!(
+        pileup.is_empty() || !seqs.is_empty(),
+        "'{}' has none of the chromosomes of the BAM file",
+        reference.display()
+    );
+    for col in &mut pileup {
+        if let Some(&b) = seqs.get(&col.chrom).and_then(|s| s.get(col.pos as usize)) {
+            col.ref_base = b;
+        }
+    }
     Ok(call_variants(&pileup, min_depth, min_qual))
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
 /// Mapping from base ASCII to array index 0..4 (A, C, G, T).
-const INDEX_BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+const INDEX_BASES: [u8; 4] = *b"ACGT";
 
 /// Return the index (0=A,1=C,2=G,3=T) for an ASCII base, or `None` for N/other.
 fn base_index(b: u8) -> Option<usize> {

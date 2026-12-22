@@ -1,249 +1,97 @@
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Gauge, Paragraph, Wrap},
     Frame,
 };
 
-use super::app::{AppState, Phase};
+use super::app::{self, AppState};
 
-/// Render the full Multiomics TUI to the given frame.
-pub fn render(frame: &mut Frame, state: &AppState) {
-    let area = frame.size();
+pub fn render(frame: &mut Frame, state: &AppState, elapsed: u64) {
+    let outer = Block::bordered().title(" multiomics ".bold()).border_style(Style::new().fg(Color::Cyan));
+    let inner = outer.inner(frame.area());
+    frame.render_widget(outer, frame.area());
 
-    // Outer block
-    let outer = Block::default()
-        .title(Span::styled(
-            " Multiomics ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-    let inner = outer.inner(area);
-    frame.render_widget(outer, area);
-
-    // Split into: top status bar, middle content, bottom key hints
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // status bar
-            Constraint::Min(10),   // main content
-            Constraint::Length(1), // key hints
-        ])
-        .split(inner);
-
-    render_status_bar(frame, rows[0], state);
-    render_main_content(frame, rows[1], state);
-    render_key_hints(frame, rows[2]);
-}
-
-fn render_status_bar(frame: &mut Frame, area: Rect, state: &AppState) {
-    let elapsed = format_duration(state.elapsed_secs);
-    let eta = state
-        .eta_secs
-        .map(|s| format!("ETA: {}", format_duration(s)))
-        .unwrap_or_else(|| "ETA: --:--".to_string());
-
-    let text = Line::from(vec![
-        Span::styled(
-            format!("  Phase: {:30}", state.phase.label()),
-            Style::default().fg(Color::White),
-        ),
-        Span::styled(
-            format!("Elapsed: {}  {}", elapsed, eta),
-            Style::default().fg(Color::DarkGray),
-        ),
+    let [status, main, hints] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let line = Line::from(vec![
+        Span::raw(format!(" {:<28}", state.phase.label())),
+        Span::raw(clock(elapsed)).fg(Color::DarkGray),
     ]);
-    frame.render_widget(Paragraph::new(text), area);
+    frame.render_widget(line, status);
+    let [left, right] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(main);
+    progress(frame, left, state);
+    messages(frame, right, state);
+    frame.render_widget(Line::from(vec![" q".yellow().bold(), ": abort".fg(Color::DarkGray)]), hints);
 }
 
-fn render_main_content(frame: &mut Frame, area: Rect, state: &AppState) {
-    // Split horizontally: left gauges (2/3), right insights (1/3)
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(area);
-
-    render_progress_gauges(frame, cols[0], state);
-    render_insights_panel(frame, cols[1], state);
-}
-
-fn render_progress_gauges(frame: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::default()
-        .title(" Progress ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-    let inner = block.inner(area);
+fn progress(frame: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::bordered().title(" Progress ").border_style(Style::new().fg(Color::DarkGray));
+    let rows = Layout::vertical([Constraint::Length(2); 4]).split(block.inner(area));
     frame.render_widget(block, area);
-
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(0),
-        ])
-        .split(inner);
-
-    render_gauge(
-        frame,
-        rows[0],
-        "GENOMICS",
-        state.genomics_pct,
-        state.genomics_rps,
-        Color::Green,
-        matches!(state.phase, Phase::Genomics),
-    );
-    render_gauge(
-        frame,
-        rows[1],
-        "TRANSCRIPTOMICS",
-        state.transcr_pct,
-        state.transcr_rps,
-        Color::Blue,
-        matches!(state.phase, Phase::Transcriptomics),
-    );
-    render_gauge(
-        frame,
-        rows[2],
-        "EPIGENOMICS",
-        state.epigen_pct,
-        state.epigen_rps,
-        Color::Magenta,
-        matches!(state.phase, Phase::Epigenomics),
-    );
-    render_gauge(
-        frame,
-        rows[3],
-        "INTEGRATION",
-        state.integration_pct,
-        0.0,
-        Color::Yellow,
-        matches!(state.phase, Phase::Integration),
-    );
+    let integration = app::Gauge { pct: state.integration_pct, ..Default::default() };
+    let gauges = [
+        ("Genomics", state.genomics, Color::Green),
+        ("Transcriptomics", state.transcriptomics, Color::Blue),
+        ("Epigenomics", state.epigenomics, Color::Magenta),
+        ("Integration", integration, Color::Yellow),
+    ];
+    for ((name, g, color), row) in gauges.into_iter().zip(rows.iter()) {
+        let detail = match g {
+            app::Gauge { skipped: true, .. } => "no input".to_string(),
+            app::Gauge { rps, .. } if rps > 0.0 => format!("{:.0}%  {rps:.0}/s", g.pct),
+            _ => format!("{:.0}%", g.pct),
+        };
+        let widget = Gauge::default()
+            .gauge_style(Style::new().fg(color).add_modifier(Modifier::BOLD))
+            .ratio(if g.pct.is_finite() { (g.pct / 100.0).clamp(0.0, 1.0) } else { 0.0 })
+            .label(format!("{name:<16}{detail:>18}"));
+        frame.render_widget(widget, Rect { height: row.height.min(1), ..*row });
+    }
 }
 
-fn render_gauge(
-    frame: &mut Frame,
-    area: Rect,
-    label: &str,
-    pct: f64,
-    rps: f64,
-    color: Color,
-    active: bool,
-) {
-    let ratio = (pct / 100.0).clamp(0.0, 1.0);
-    let rps_str = if rps > 0.0 {
-        format!("{:.0} rec/s", rps)
-    } else {
-        "waiting...".to_string()
-    };
-    let gauge_label = format!("{:<18} {:>12}", label, rps_str);
-
-    let style = if active {
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(color)
-    };
-
-    let gauge = Gauge::default()
-        .block(Block::default())
-        .gauge_style(style)
-        .ratio(ratio)
-        .label(gauge_label);
-    frame.render_widget(gauge, area);
-}
-
-fn render_insights_panel(frame: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::default()
-        .title(" Live Insights ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let items: Vec<ListItem> = state
-        .insights_live
+fn messages(frame: &mut Frame, area: Rect, state: &AppState) {
+    let lines: Vec<Line> = state
+        .insights
         .iter()
         .map(|msg| {
-            let color = if msg.starts_with("[CRIT]") {
-                Color::Red
-            } else if msg.starts_with("[WARN]") {
-                Color::Yellow
-            } else {
-                Color::Green
+            let color = match msg.get(..6) {
+                Some("[CRIT]") => Color::Red,
+                Some("[WARN]") => Color::Yellow,
+                _ => Color::Reset,
             };
-            let line = Line::from(Span::styled(msg.clone(), Style::default().fg(color)));
-            ListItem::new(line)
+            Line::from(msg.as_str()).style(color)
         })
         .collect();
-
-    let list = List::new(items);
-    frame.render_widget(
-        Paragraph::new(
-            state
-                .insights_live
-                .iter()
-                .map(|msg| {
-                    let color = if msg.starts_with("[CRIT]") {
-                        Color::Red
-                    } else if msg.starts_with("[WARN]") {
-                        Color::Yellow
-                    } else {
-                        Color::Green
-                    };
-                    Line::from(Span::styled(msg.clone(), Style::default().fg(color)))
-                })
-                .collect::<Vec<_>>(),
-        )
-        .wrap(Wrap { trim: true }),
-        inner,
-    );
-
-    // Suppress unused variable warning for list
-    drop(list);
+    let block = Block::bordered().title(" Findings ").border_style(Style::new().fg(Color::DarkGray));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }).block(block), area);
 }
 
-fn render_key_hints(frame: &mut Frame, area: Rect) {
-    let hints = Paragraph::new(Line::from(vec![
-        Span::styled(
-            "  q",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": quit  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "p",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": pause  ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            "Ctrl-C",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(": exit", Style::default().fg(Color::DarkGray)),
-    ]))
-    .alignment(Alignment::Left);
-    frame.render_widget(hints, area);
+fn clock(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
-fn format_duration(secs: u64) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{:02}:{:02}:{:02}", h, m, s)
-    } else {
-        format!("{:02}:{:02}", m, s)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn draws_at_any_size() {
+        let mut state = AppState::default();
+        state.genomics.pct = 40.0;
+        state.epigenomics.skipped = true;
+        state.push_insight("[WARN] ğüş check".into(), 8);
+        for (w, h) in [(100, 20), (30, 5), (1, 1)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| render(f, &state, 61)).unwrap();
+            if w == 100 {
+                let screen = t.backend().to_string();
+                for part in ["40%", "no input", "00:01:01", "check"] {
+                    assert!(screen.contains(part), "{screen}");
+                }
+            }
+        }
     }
 }

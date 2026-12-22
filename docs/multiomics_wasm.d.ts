@@ -2,32 +2,32 @@
 /* eslint-disable */
 
 /**
- * Run all three modalities and a lightweight integration summary from raw bytes.
- * Returns a JSON string of `{ genomics, transcriptomics, epigenomics, integration }`,
- * or `{"error":"..."}` on failure.
+ * Analyse up to three files, plain or gzip-compressed. An empty array means
+ * "not supplied". `genome_mb` is the sequenced territory for the tumor
+ * mutational burden; without it, it is guessed from the VCF.
+ *
+ * Returns JSON with the keys `genomics`, `transcriptomics`, `epigenomics`,
+ * `integration` and `sample_context`, or `{"error": "..."}`.
  */
-export function analyze_all(vcf: Uint8Array, tsv: Uint8Array, bed: Uint8Array): string;
+export function analyze_all(vcf: Uint8Array | number[], tsv: Uint8Array | number[], bed: Uint8Array | number[], genome_mb?: number | null): string;
 
 /**
- * Parse and analyse a BED methylation file from raw bytes.
- * Returns a JSON string of `EpigenomicsSummary`, or `{"error":"..."}` on failure.
+ * Analyse a methylation file. Returns JSON, or `{"error": "..."}`.
  */
-export function analyze_epigenomics(data: Uint8Array): string;
+export function analyze_epigenomics(data: Uint8Array | number[]): string;
 
 /**
- * Parse and analyse a VCF file from raw bytes.
- * Returns a JSON string of `GenomicsSummary`, or `{"error":"..."}` on failure.
+ * Analyse a VCF file. Returns JSON, or `{"error": "..."}`.
  */
-export function analyze_genomics(data: Uint8Array): string;
+export function analyze_genomics(data: Uint8Array | number[]): string;
 
 /**
- * Parse and analyse an expression-matrix TSV from raw bytes.
- * Returns a JSON string of `TranscriptomicsSummary`, or `{"error":"..."}` on failure.
+ * Analyse an expression matrix (TPM). Returns JSON, or `{"error": "..."}`.
  */
-export function analyze_transcriptomics(data: Uint8Array): string;
+export function analyze_transcriptomics(data: Uint8Array | number[]): string;
 
 /**
- * Returns the crate version string.
+ * Version of this build.
  */
 export function get_version(): string;
 
@@ -35,15 +35,18 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly analyze_all: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
+    readonly analyze_all: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly analyze_epigenomics: (a: number, b: number, c: number) => void;
     readonly analyze_genomics: (a: number, b: number, c: number) => void;
     readonly analyze_transcriptomics: (a: number, b: number, c: number) => void;
     readonly get_version: (a: number) => void;
     readonly __wbindgen_export: (a: number) => void;
+    readonly __wbindgen_export2: () => number;
+    readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_add_to_stack_pointer: (a: number) => number;
-    readonly __wbindgen_export2: (a: number, b: number) => number;
-    readonly __wbindgen_export3: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_export3: (a: number, b: number) => number;
+    readonly __wbindgen_export4: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_start: () => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;

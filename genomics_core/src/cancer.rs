@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::alleles::AlleleChange;
+use crate::reference::RefSeqs;
 use crate::types::VariantRecord;
 
 // ── Tumor Mutational Burden (TMB) ─────────────────────────────────────────────
@@ -19,18 +21,40 @@ pub struct TmbResult {
     pub genome_mb: f64,
     /// TMB = total_variants / genome_mb.
     pub tmb: f64,
-    /// "TMB-H" (≥10), "TMB-L" (1–<10), "TMB-ZERO" (<1).
+    /// "TMB-H" (≥10), "TMB-L" (1–<10), "TMB-ZERO" (<1), or "INDETERMINATE" when
+    /// the burden is only plausible for germline calls.
     pub tmb_class: String,
     /// Source of genome_mb: "WGS (auto)", "WES (auto)", "user-specified".
     pub genome_mb_source: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Burden above which a call set is taken to contain germline variants.
+///
+/// A human genome carries 1000–1500 germline variants per Mb, whereas even
+/// POLE-mutant ultra-hypermutated tumours rarely exceed a few hundred.
+const GERMLINE_LIKE_TMB: f64 = 500.0;
+
+impl TmbResult {
+    pub fn is_germline_like(&self) -> bool {
+        self.tmb > GERMLINE_LIKE_TMB
+    }
 }
 
 /// Compute TMB from a variant count and an effective genome size.
 ///
 /// Reference: Chalmers et al. 2017 (Genome Medicine); FDA approval 2020.
 pub fn compute_tmb(total_variants: u64, genome_mb: f64, genome_mb_source: &str) -> TmbResult {
-    let tmb = total_variants as f64 / genome_mb;
-    let tmb_class = if tmb >= 10.0 {
+    let tmb = if genome_mb > 0.0 {
+        total_variants as f64 / genome_mb
+    } else {
+        0.0
+    };
+    let germline_like = tmb > GERMLINE_LIKE_TMB;
+    let tmb_class = if germline_like {
+        "INDETERMINATE".to_string()
+    } else if tmb >= 10.0 {
         "TMB-H".to_string()
     } else if tmb >= 1.0 {
         "TMB-L".to_string()
@@ -43,60 +67,58 @@ pub fn compute_tmb(total_variants: u64, genome_mb: f64, genome_mb_source: &str) 
         tmb,
         tmb_class,
         genome_mb_source: genome_mb_source.to_string(),
+        note: germline_like.then(|| {
+            format!(
+                "{tmb:.0} variants/Mb is a germline-scale burden. TMB is defined on somatic \
+                 mutations — supply a tumour/normal-filtered VCF."
+            )
+        }),
     }
 }
 
 // ── Microsatellite Instability (MSI) ─────────────────────────────────────────
 
-/// MSI result derived from the homopolymer indel fraction and short-indel burden.
+/// MSI assessment from somatic indels.
 ///
-/// FDA approved pembrolizumab for MSI-H tumors regardless of histology (2017).
+/// With a reference genome this implements the MSIseq decision rule; without
+/// one, repeat context is unknown and only a rough heuristic is available.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MsiResult {
     pub total_variants: u64,
     pub total_indels: u64,
-    /// Number of indels classified as homopolymer-context (≥3 same bases deleted/inserted).
+    /// Indels whose inserted/deleted sequence is itself a run of ≥3 identical bases.
     pub homopolymer_indels: u64,
     /// Fraction of indels in homopolymer context.
     pub homopolymer_indel_frac: f64,
     /// Fraction of ALL variants that are short (1–4 bp) indels.
     pub short_indel_frac: f64,
-    /// Composite MSI score: homopolymer_frac × 0.6 + short_indel_frac × 0.4.
+    /// Heuristic score: homopolymer_frac × 0.6 + short_indel_frac × 0.4.
     pub msi_score: f64,
-    /// "MSI-H" (>0.30), "MSI-L" (0.10–0.30), "MSS" (<0.10).
+    /// With reference: "MSI-H" or "MSS". Without: "MSI-H" (>0.30), "MSI-L"
+    /// (0.10–0.30), "MSS". "INDETERMINATE" for germline-scale call sets.
     pub msi_class: String,
-    /// Note when total_indels < 30: result may be unreliable.
+    /// Reliability caveat.
     pub note: Option<String>,
+    /// Which rule produced `msi_class`.
+    #[serde(default)]
+    pub method: String,
+    /// Indels that change the length of a simple repeat (reference only).
+    #[serde(default)]
+    pub repeat_indels: Option<u64>,
+    /// `repeat_indels` per megabase — "S.ind" in the MSIseq paper.
+    #[serde(default)]
+    pub repeat_indels_per_mb: Option<f64>,
 }
 
-/// Returns true if the indel (ref, alt) involves a homopolymer run of ≥3 identical bases.
+/// MSIseq cut-off on simple-repeat indels per Mb.
 ///
-/// For deletions: checks whether the deleted sequence is a single-base repeat.
-/// For insertions: checks whether the inserted sequence is a single-base repeat.
-fn is_homopolymer_indel(ref_allele: &str, alt_allele: &str) -> bool {
-    let ref_len = ref_allele.len();
-    let alt_len = alt_allele.len();
-    if ref_len == alt_len {
-        return false;
-    }
-    let seq = if ref_len > alt_len {
-        // Deletion: deleted sequence = ref_allele[alt_len..]
-        &ref_allele[alt_len..]
-    } else {
-        // Insertion: inserted sequence = alt_allele[ref_len..]
-        &alt_allele[ref_len..]
-    };
-    if seq.len() < 3 {
-        return false;
-    }
-    let first = seq.as_bytes()[0];
-    seq.bytes().all(|b| b == first)
-}
+/// Huang MN et al. (2015) Sci Rep 5:13321, doi:10.1038/srep13321. Trained on
+/// 361 TCGA exomes; >98 % concordance with clinical assays on 163 further tumours.
+const MSISEQ_S_IND_CUTOFF: f64 = 0.395;
 
-/// Compute MSI score from the full variant list.
+/// Count heuristic indel features that need no reference.
 ///
-/// References: Bonneville et al. 2017 (JCO Precision Oncology),
-/// Cortes-Ciriano et al. 2017 (Nature Communications).
+/// This is not a validated classifier: prefer [`compute_msi_with_reference`].
 pub fn compute_msi(variants: &[VariantRecord]) -> MsiResult {
     let total_variants = variants.len() as u64;
     let mut total_indels: u64 = 0;
@@ -104,47 +126,38 @@ pub fn compute_msi(variants: &[VariantRecord]) -> MsiResult {
     let mut short_indels: u64 = 0; // 1–4 bp indels
 
     for v in variants {
-        let ref_len = v.ref_allele.len();
-        let alt_len = v.alt_allele.len();
-        if ref_len == alt_len {
-            continue; // SNP or MNP — not an indel
-        }
-        total_indels += 1;
-        let indel_size = ref_len.abs_diff(alt_len);
-        if indel_size >= 1 && indel_size <= 4 {
-            short_indels += 1;
-        }
-        if is_homopolymer_indel(&v.ref_allele, &v.alt_allele) {
-            homopolymer_indels += 1;
+        match v.change() {
+            AlleleChange::Insertion { seq, .. } | AlleleChange::Deletion { seq, .. } => {
+                total_indels += 1;
+                if seq.len() <= 4 {
+                    short_indels += 1;
+                }
+                if seq.len() >= 3 && seq.iter().all(|b| b.eq_ignore_ascii_case(&seq[0])) {
+                    homopolymer_indels += 1;
+                }
+            }
+            AlleleChange::Complex => total_indels += 1,
+            _ => {}
         }
     }
 
-    let homopolymer_indel_frac = if total_indels == 0 {
-        0.0
-    } else {
-        homopolymer_indels as f64 / total_indels as f64
-    };
-
-    let short_indel_frac = if total_variants == 0 {
-        0.0
-    } else {
-        short_indels as f64 / total_variants as f64
-    };
-
+    let frac = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+    let homopolymer_indel_frac = frac(homopolymer_indels, total_indels);
+    let short_indel_frac = frac(short_indels, total_variants);
     let msi_score = homopolymer_indel_frac * 0.6 + short_indel_frac * 0.4;
 
     let msi_class = if msi_score > 0.30 {
-        "MSI-H".to_string()
+        "MSI-H"
     } else if msi_score >= 0.10 {
-        "MSI-L".to_string()
+        "MSI-L"
     } else {
-        "MSS".to_string()
+        "MSS"
     };
 
     let note = if total_indels < 30 {
-        Some("Low indel count — MSI result may be unreliable".to_string())
+        "Low indel count — MSI result may be unreliable"
     } else {
-        None
+        "Heuristic without repeat context — supply --reference for the validated MSIseq rule"
     };
 
     MsiResult {
@@ -154,9 +167,80 @@ pub fn compute_msi(variants: &[VariantRecord]) -> MsiResult {
         homopolymer_indel_frac,
         short_indel_frac,
         msi_score,
-        msi_class,
-        note,
+        msi_class: msi_class.to_string(),
+        note: Some(note.to_string()),
+        method: "heuristic (no reference)".to_string(),
+        repeat_indels: None,
+        repeat_indels_per_mb: None,
     }
+}
+
+/// Smallest tandem unit of `seq` (`ATAT` → `AT`).
+fn repeat_unit(seq: &[u8]) -> &[u8] {
+    (1..=seq.len())
+        .find(|&u| seq.len().is_multiple_of(u) && seq.chunks(u).all(|c| c.eq_ignore_ascii_case(&seq[..u])))
+        .map_or(seq, |u| &seq[..u])
+}
+
+/// Does an indel of `seq` at 0-based `pos` change the length of a simple repeat?
+///
+/// Simple repeats are mononucleotide runs ≥5 bp and di- to tetranucleotide
+/// units repeated ≥4 times in the reference.
+fn in_simple_repeat(reference: &[u8], pos: usize, seq: &[u8]) -> bool {
+    let unit = repeat_unit(seq);
+    let u = unit.len();
+    if u > 4 || pos > reference.len() {
+        return false;
+    }
+    let is_unit = |c: &&[u8]| c.eq_ignore_ascii_case(unit);
+    let right = reference[pos..].chunks_exact(u).take_while(is_unit).count();
+    let left = reference[..pos].rchunks_exact(u).take_while(is_unit).count();
+    left + right >= if u == 1 { 5 } else { 4 }
+}
+
+/// 0-based reference index of the first inserted/deleted base.
+fn change_start(v: &VariantRecord, offset: usize) -> Option<usize> {
+    usize::try_from(v.pos.checked_sub(1)?).ok()?.checked_add(offset)
+}
+
+/// Classify MSI with the MSIseq rule: simple-repeat indels per Mb > 0.395.
+///
+/// `callable_mb` is the sequenced territory — the same denominator as TMB.
+pub fn compute_msi_with_reference(
+    variants: &[VariantRecord],
+    ref_seqs: &RefSeqs,
+    callable_mb: f64,
+    germline_like: bool,
+) -> MsiResult {
+    let mut res = compute_msi(variants);
+    let n = variants
+        .iter()
+        .filter(|v| match v.change() {
+            AlleleChange::Insertion { seq, offset } | AlleleChange::Deletion { seq, offset } => {
+                match (ref_seqs.get(&v.chrom), change_start(v, offset)) {
+                    (Some(r), Some(p)) => in_simple_repeat(r, p, seq),
+                    _ => false,
+                }
+            }
+            _ => false,
+        })
+        .count() as u64;
+    let per_mb = if callable_mb > 0.0 { n as f64 / callable_mb } else { 0.0 };
+
+    res.repeat_indels = Some(n);
+    res.repeat_indels_per_mb = Some(per_mb);
+    res.method = "MSIseq rule (simple-repeat indels/Mb > 0.395)".to_string();
+    if germline_like {
+        res.msi_class = "INDETERMINATE".to_string();
+        res.note = Some("Germline-scale call set — MSI is defined on somatic indels".to_string());
+    } else {
+        res.msi_class = if per_mb > MSISEQ_S_IND_CUTOFF { "MSI-H" } else { "MSS" }.to_string();
+        res.note = Some(
+            "Rule trained on exomes; depends on an accurate callable size (--tmb-genome-mb)"
+                .to_string(),
+        );
+    }
+    res
 }
 
 // ── Tumor Purity ──────────────────────────────────────────────────────────────
@@ -174,9 +258,9 @@ pub struct TumorPurityResult {
     /// None when methylation data is absent (global_meth_pct == 0.0).
     pub methylation_purity: Option<f64>,
     /// Consensus estimate: weighted mean (VAF weight=0.7, meth weight=0.3).
-    /// If only one source available, uses that source alone.
+    /// None without a VAF-based estimate.
     pub consensus_purity: Option<f64>,
-    /// "LOW" (<40%), "MODERATE" (40–70%), "HIGH" (>70%).
+    /// "LOW" (<40%), "MODERATE" (40–70%), "HIGH" (>70%) or "UNKNOWN".
     pub purity_class: String,
     /// Cross-modal discordance flag: true when |vaf_purity - methylation_purity| > 0.25.
     /// Indicates sample heterogeneity or technical artifact.
@@ -238,12 +322,12 @@ pub fn estimate_tumor_purity(
     let consensus_purity = match (vaf_purity, methylation_purity) {
         (Some(v), Some(m)) => Some(v * 0.7 + m * 0.3),
         (Some(v), None) => Some(v),
-        (None, Some(m)) => Some(m),
-        (None, None) => None,
+        // Global hypomethylation varies with tissue and assay; alone it does not
+        // determine a purity.
+        (None, _) => None,
     };
 
-    let purity_for_class = consensus_purity.or(vaf_purity).or(methylation_purity);
-    let purity_class = match purity_for_class {
+    let purity_class = match consensus_purity {
         Some(p) if p > 0.7 => "HIGH".to_string(),
         Some(p) if p >= 0.4 => "MODERATE".to_string(),
         Some(_) => "LOW".to_string(),
@@ -291,7 +375,10 @@ pub fn detect_kataegis(variants: &[VariantRecord]) -> Vec<KataegisLocus> {
     // Group variants by chromosome
     let mut by_chrom: HashMap<&str, Vec<(u64, &VariantRecord)>> = HashMap::new();
     for v in variants {
-        by_chrom.entry(&v.chrom).or_default().push((v.pos, v));
+        // Kataegis is defined on single-base substitutions only.
+        if matches!(v.change(), AlleleChange::Snv(..)) {
+            by_chrom.entry(&v.chrom).or_default().push((v.pos, v));
+        }
     }
 
     let mut loci: Vec<KataegisLocus> = Vec::new();
@@ -357,20 +444,15 @@ pub fn detect_kataegis(variants: &[VariantRecord]) -> Vec<KataegisLocus> {
             // Compute dominant substitution change among SNPs in this window
             let mut change_counts: HashMap<String, usize> = HashMap::new();
             for (_, v) in positions.iter().take(end_idx + 1).skip(start_idx) {
-                // Only SNPs (single-base substitutions)
-                if v.ref_allele.len() == 1 && v.alt_allele.len() == 1 {
-                    let change = format!(
-                        ">{}",
-                        v.alt_allele.chars().next().unwrap_or('N')
-                    );
-                    let ref_char = v.ref_allele.chars().next().unwrap_or('N');
-                    let key = format!("{ref_char}{change}");
+                if let AlleleChange::Snv(r, a) = v.change() {
+                    let key = format!("{}>{}", r as char, a as char);
                     *change_counts.entry(key).or_insert(0) += 1;
                 }
             }
             let dominant_change = change_counts
                 .into_iter()
-                .max_by_key(|(_, count)| *count)
+                // Tie-break on the label: hash-map order would make reports differ between runs.
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
                 .map(|(k, _)| k)
                 .unwrap_or_else(|| "N/A".to_string());
 
@@ -395,19 +477,24 @@ pub fn detect_kataegis(variants: &[VariantRecord]) -> Vec<KataegisLocus> {
 
 // ── HRD Score ─────────────────────────────────────────────────────────────────
 
-/// Homologous Recombination Deficiency score derived from indel size distribution.
+/// Homologous recombination deficiency *indicator* derived from indels.
+///
+/// The composite score is an exploratory heuristic. It is not the genomic-scar
+/// HRD score (LOH + TAI + LST) used by clinical assays, which needs allele-
+/// specific copy number.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HrdScore {
     pub total_indels: u64,
-    /// Fraction of deletions with size 1 bp (often NHEJ/replication slip).
+    /// Fraction of indels that are 1 bp deletions (often replication slippage).
     pub del_1bp_frac: f64,
-    /// Fraction of deletions with size 2–5 bp.
+    /// Fraction of indels that are 2–5 bp deletions.
     pub del_2_5bp_frac: f64,
-    /// Fraction of deletions with size 6–50 bp (enriched in HRD tumors).
+    /// Fraction of indels that are 6–50 bp deletions (enriched in HRD tumors).
     pub del_6_50bp_frac: f64,
-    /// Fraction of insertions with size > 3 bp.
+    /// Fraction of indels that are insertions > 3 bp.
     pub ins_gt3bp_frac: f64,
-    /// Fraction of deletions with microhomology >= 1 bp at the deletion site.
+    /// Fraction of *deletions* with flanking microhomology (COSMIC ID definition:
+    /// ≥2 bp deleted, ≥1 bp homology, not a tandem-repeat contraction).
     /// Only populated when a reference FASTA is provided.
     #[serde(default)]
     pub del_with_mh_frac: f64,
@@ -426,317 +513,114 @@ pub struct HrdScore {
 
 /// Compute the HRD-indel score from variant indel size distribution.
 ///
-/// Scientific basis: HRD tumors (BRCA1/2 deficient) show enrichment of deletions
-/// at microhomology sequences (6–50 bp deletions, COSMIC signature ID8) and large
-/// insertions. Without flanking reference sequence, deletion LENGTH is the best
+/// HRD tumors (BRCA1/2 deficient) show an excess of deletions at microhomology
+/// (COSMIC ID6 / ID8). Without flanking sequence, deletion LENGTH is the best
 /// available proxy.
-///
-/// References: Watkins et al. 2020 (Nature Communications),
-/// Chan et al. 2015 (Nature Genetics).
 pub fn compute_hrd_score(variants: &[VariantRecord]) -> HrdScore {
-    let mut del_1bp: u64 = 0;
-    let mut del_2_5bp: u64 = 0;
-    let mut del_6_50bp: u64 = 0;
-    let mut ins_gt3bp: u64 = 0;
-    let mut total_indels: u64 = 0;
-
-    for v in variants {
-        let ref_len = v.ref_allele.len();
-        let alt_len = v.alt_allele.len();
-        if ref_len == alt_len {
-            continue; // SNP or MNP — skip
-        }
-        total_indels += 1;
-        if ref_len > alt_len {
-            // Deletion
-            let size = ref_len - alt_len;
-            match size {
-                1 => del_1bp += 1,
-                2..=5 => del_2_5bp += 1,
-                6..=50 => del_6_50bp += 1,
-                _ => {} // >50 bp deletions not categorized in primary bins
-            }
-        } else {
-            // Insertion
-            let size = alt_len - ref_len;
-            if size > 3 {
-                ins_gt3bp += 1;
-            }
-        }
-    }
-
-    let (del_1bp_frac, del_2_5bp_frac, del_6_50bp_frac, ins_gt3bp_frac) =
-        if total_indels == 0 {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            let n = total_indels as f64;
-            (
-                del_1bp as f64 / n,
-                del_2_5bp as f64 / n,
-                del_6_50bp as f64 / n,
-                ins_gt3bp as f64 / n,
-            )
-        };
-
-    let hrd_indel_score = del_6_50bp_frac * 0.6 + ins_gt3bp_frac * 0.4;
-
-    let hrd_class = if hrd_indel_score > 0.25 {
-        "HRD-HIGH".to_string()
-    } else if hrd_indel_score >= 0.1 {
-        "HRD-INTERMEDIATE".to_string()
-    } else {
-        "HRD-LOW".to_string()
-    };
-
-    let note = if total_indels < 50 {
-        Some("Low indel count — result may be unreliable".to_string())
-    } else {
-        None
-    };
-
-    HrdScore {
-        total_indels,
-        del_1bp_frac,
-        del_2_5bp_frac,
-        del_6_50bp_frac,
-        ins_gt3bp_frac,
-        del_with_mh_frac: 0.0,
-        hrd_indel_score,
-        hrd_class,
-        note,
-        reference_used: false,
-    }
+    hrd_score(variants, None)
 }
 
-// ── Microhomology-based HRD ───────────────────────────────────────────────────
-
-/// Compute microhomology length at a deletion site.
-///
-/// `deleted_seq`: the deleted bases (ref bases beyond the first shared base).
-/// `left_flank`: reference bases immediately left of the deletion.
-/// `right_flank`: reference bases immediately right of the deletion end.
-///
-/// Returns the maximum of left-flank and right-flank microhomology lengths.
-fn microhomology_length(
-    deleted_seq: &[u8],
-    left_flank: &[u8],
-    right_flank: &[u8],
-) -> usize {
-    let del_len = deleted_seq.len();
-    // Left MH: compare end of left_flank with deleted_seq
-    let left_mh = (1..=del_len.min(left_flank.len()))
-        .rev()
-        .find(|&k| left_flank[left_flank.len() - k..] == deleted_seq[..k])
-        .unwrap_or(0);
-    // Right MH: compare start of right_flank with end of deleted_seq
-    let right_mh = (1..=del_len.min(right_flank.len()))
-        .rev()
-        .find(|&k| right_flank[..k] == deleted_seq[del_len - k..])
-        .unwrap_or(0);
-    left_mh.max(right_mh)
-}
-
-/// Public wrapper around [`parse_fasta_selective`] for reuse by other modules
-/// (e.g. reference-guided COSMIC signature analysis).
-pub fn parse_fasta_selective_pub(
-    data: &[u8],
-    needed_chroms: &std::collections::HashSet<&str>,
-) -> HashMap<String, Vec<u8>> {
-    parse_fasta_selective(data, needed_chroms)
-}
-
-/// Parse a FASTA file into a map of chromosome name → uppercase sequence bytes.
-/// Only chromosomes present in `needed_chroms` are retained to save memory.
-fn parse_fasta_selective(
-    data: &[u8],
-    needed_chroms: &std::collections::HashSet<&str>,
-) -> HashMap<String, Vec<u8>> {
-    let mut map: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_seq: Vec<u8> = Vec::new();
-
-    for line in data.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if line[0] == b'>' {
-            // Flush previous
-            if let Some(name) = current_name.take() {
-                if needed_chroms.contains(name.as_str()) {
-                    map.insert(name, std::mem::take(&mut current_seq));
-                } else {
-                    current_seq.clear();
-                }
-            }
-            // Parse header: take first whitespace-delimited token after '>'
-            let header = &line[1..];
-            let name_bytes = header
-                .iter()
-                .position(|&b| b == b' ' || b == b'\t' || b == b'\r')
-                .map_or(header, |n| &header[..n]);
-            let name = String::from_utf8_lossy(name_bytes).into_owned();
-            current_name = Some(name);
-        } else {
-            // Strip carriage returns and accumulate as uppercase
-            let trimmed = if line.last() == Some(&b'\r') {
-                &line[..line.len() - 1]
-            } else {
-                line
-            };
-            current_seq.extend(trimmed.iter().map(|b| b.to_ascii_uppercase()));
-        }
-    }
-    // Flush last record
-    if let Some(name) = current_name {
-        if needed_chroms.contains(name.as_str()) {
-            map.insert(name, current_seq);
-        }
-    }
-    map
-}
-
-/// Compute the HRD-indel score using reference-guided microhomology detection.
-///
-/// Requires a reference FASTA file. For each deletion variant, looks up flanking
-/// sequence and computes microhomology length. Deletions with MH >= 1 bp are
-/// characteristic of HR deficiency (COSMIC signature ID8).
-///
-/// The enhanced score formula:
-///   `hrd_indel_score = del_with_mh_frac * 0.7 + del_6_50bp_frac * 0.3`
-///
-/// References: Watkins et al. 2020 (Nature Communications),
-/// Chan et al. 2015 (Nature Genetics).
+/// HRD-indel score using the reference to detect microhomology at deletions,
+/// the feature with the largest weight in HRDetect (Davies et al. 2017, Nat Med).
 pub fn compute_hrd_score_with_reference(
     variants: &[VariantRecord],
-    reference_path: &std::path::Path,
-) -> anyhow::Result<HrdScore> {
-    use memmap2::Mmap;
+    ref_seqs: &RefSeqs,
+) -> HrdScore {
+    hrd_score(variants, Some(ref_seqs))
+}
 
-    let file = std::fs::File::open(reference_path)
-        .map_err(|e| anyhow::anyhow!("Cannot open reference FASTA '{}': {e}", reference_path.display()))?;
+/// Microhomology length at a deletion, following the COSMIC ID-83 definition.
+///
+/// Re-joining is homology-mediated when the *start* of the deleted sequence
+/// matches the bases right of it, or its *end* matches the bases left of it.
+/// A full-length match is a tandem-repeat contraction (slippage), not
+/// microhomology, and returns 0.
+fn microhomology_length(deleted: &[u8], left_flank: &[u8], right_flank: &[u8]) -> usize {
+    let eq = |(a, b): &(&u8, &u8)| a.eq_ignore_ascii_case(b);
+    let right = deleted.iter().zip(right_flank).take_while(eq).count();
+    let left = deleted.iter().rev().zip(left_flank.iter().rev()).take_while(eq).count();
+    if right == deleted.len() || left == deleted.len() {
+        return 0;
+    }
+    right.max(left)
+}
 
-    // SAFETY: file is not modified while this process holds the Mmap.
-    let mmap = unsafe { Mmap::map(&file) }
-        .map_err(|e| anyhow::anyhow!("Cannot mmap reference FASTA: {e}"))?;
-
-    let _ = mmap.advise(memmap2::Advice::Sequential);
-
-    // Collect chromosome names needed
-    let needed_chroms: std::collections::HashSet<&str> = variants
-        .iter()
-        .map(|v| v.chrom.as_str())
-        .collect();
-
-    let ref_seqs = parse_fasta_selective(mmap.as_ref(), &needed_chroms);
-
-    let mut del_1bp: u64 = 0;
-    let mut del_2_5bp: u64 = 0;
-    let mut del_6_50bp: u64 = 0;
-    let mut ins_gt3bp: u64 = 0;
-    let mut del_with_mh: u64 = 0;
-    let mut total_indels: u64 = 0;
+fn hrd_score(variants: &[VariantRecord], ref_seqs: Option<&RefSeqs>) -> HrdScore {
+    let mut del_1bp = 0u64;
+    let mut del_2_5bp = 0u64;
+    let mut del_6_50bp = 0u64;
+    let mut ins_gt3bp = 0u64;
+    let mut del_with_mh = 0u64;
+    let mut total_dels = 0u64;
+    let mut total_indels = 0u64;
 
     for v in variants {
-        let ref_len = v.ref_allele.len();
-        let alt_len = v.alt_allele.len();
-        if ref_len == alt_len {
-            continue; // SNP or MNP — skip
-        }
-        total_indels += 1;
-        if ref_len > alt_len {
-            // Deletion
-            let size = ref_len - alt_len;
-            match size {
-                1 => del_1bp += 1,
-                2..=5 => del_2_5bp += 1,
-                6..=50 => del_6_50bp += 1,
-                _ => {}
-            }
-            // Microhomology detection
-            // pos is 1-based in VCF; the ref allele starts at pos.
-            // The deleted bases are ref_allele[alt_len..] (after the shared anchor base(s)).
-            if let Some(seq) = ref_seqs.get(&v.chrom) {
-                // VCF convention: REF includes anchor base at pos (1-based).
-                // deleted bases = ref_allele[alt_len..] (the actual removed sequence)
-                let deleted_bytes = &v.ref_allele.as_bytes()[alt_len..];
-                let del_len = deleted_bytes.len();
-
-                // del_start_0 in 0-based coords: first deleted base is at (v.pos - 1 + alt_len)
-                let anchor_offset = alt_len; // number of shared bases (usually 1)
-                let del_start_0 = v.pos as usize - 1 + anchor_offset;
-
-                if del_start_0 < seq.len() {
-                    // Left flank: up to del_len bases immediately left of deletion
-                    let left_start = del_start_0.saturating_sub(del_len);
-                    let left_flank = &seq[left_start..del_start_0];
-
-                    // Right flank: up to del_len bases immediately right of deletion end
-                    let right_end_0 = del_start_0 + del_len;
-                    let right_end = (right_end_0 + del_len).min(seq.len());
-                    let right_flank = if right_end_0 < seq.len() {
-                        &seq[right_end_0..right_end]
-                    } else {
-                        &seq[0..0]
-                    };
-
-                    let mh = microhomology_length(deleted_bytes, left_flank, right_flank);
-                    if mh >= 1 {
+        match v.change() {
+            AlleleChange::Deletion { seq, offset } => {
+                total_indels += 1;
+                total_dels += 1;
+                match seq.len() {
+                    1 => del_1bp += 1,
+                    2..=5 => del_2_5bp += 1,
+                    6..=50 => del_6_50bp += 1,
+                    _ => {} // >50 bp deletions not categorized in primary bins
+                }
+                if seq.len() < 2 {
+                    continue;
+                }
+                let site = ref_seqs
+                    .and_then(|r| r.get(&v.chrom))
+                    .zip(change_start(v, offset));
+                if let Some((r, start)) = site {
+                    let end = start.saturating_add(seq.len());
+                    if end <= r.len() && microhomology_length(seq, &r[..start], &r[end..]) >= 1 {
                         del_with_mh += 1;
                     }
                 }
             }
-        } else {
-            // Insertion
-            let size = alt_len - ref_len;
-            if size > 3 {
-                ins_gt3bp += 1;
+            AlleleChange::Insertion { seq, .. } => {
+                total_indels += 1;
+                if seq.len() > 3 {
+                    ins_gt3bp += 1;
+                }
             }
+            AlleleChange::Complex => total_indels += 1,
+            _ => {}
         }
     }
 
-    let (del_1bp_frac, del_2_5bp_frac, del_6_50bp_frac, ins_gt3bp_frac, del_with_mh_frac) =
-        if total_indels == 0 {
-            (0.0, 0.0, 0.0, 0.0, 0.0)
-        } else {
-            let n = total_indels as f64;
-            (
-                del_1bp as f64 / n,
-                del_2_5bp as f64 / n,
-                del_6_50bp as f64 / n,
-                ins_gt3bp as f64 / n,
-                del_with_mh as f64 / n,
-            )
-        };
+    let frac = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+    let del_6_50bp_frac = frac(del_6_50bp, total_indels);
+    let ins_gt3bp_frac = frac(ins_gt3bp, total_indels);
+    let del_with_mh_frac = frac(del_with_mh, total_dels);
 
-    // Enhanced score: microhomology fraction weighted more heavily
-    let hrd_indel_score = del_with_mh_frac * 0.7 + del_6_50bp_frac * 0.3;
+    let hrd_indel_score = if ref_seqs.is_some() {
+        del_with_mh_frac * 0.7 + del_6_50bp_frac * 0.3
+    } else {
+        del_6_50bp_frac * 0.6 + ins_gt3bp_frac * 0.4
+    };
 
     let hrd_class = if hrd_indel_score > 0.25 {
-        "HRD-HIGH".to_string()
+        "HRD-HIGH"
     } else if hrd_indel_score >= 0.1 {
-        "HRD-INTERMEDIATE".to_string()
+        "HRD-INTERMEDIATE"
     } else {
-        "HRD-LOW".to_string()
+        "HRD-LOW"
     };
 
-    let note = if total_indels < 50 {
-        Some("Low indel count — result may be unreliable".to_string())
-    } else {
-        None
-    };
-
-    Ok(HrdScore {
+    HrdScore {
         total_indels,
-        del_1bp_frac,
-        del_2_5bp_frac,
+        del_1bp_frac: frac(del_1bp, total_indels),
+        del_2_5bp_frac: frac(del_2_5bp, total_indels),
         del_6_50bp_frac,
         ins_gt3bp_frac,
         del_with_mh_frac,
         hrd_indel_score,
-        hrd_class,
-        note,
-        reference_used: true,
-    })
+        hrd_class: hrd_class.to_string(),
+        note: (total_indels < 50)
+            .then(|| "Low indel count — result may be unreliable".to_string()),
+        reference_used: ref_seqs.is_some(),
+    }
 }
 
 // ── LOH ───────────────────────────────────────────────────────────────────────
@@ -833,7 +717,7 @@ mod tests {
             qual: 50.0,
             titv: TiTvClass::Transition,
             af,
-            gene: None,
+            ..Default::default()
         }
     }
 
@@ -863,17 +747,83 @@ mod tests {
 
     #[test]
     fn test_hrd_score_del_classification() {
-        let mut variants = Vec::new();
-        // 1 bp deletion
-        variants.push(make_variant("chr1", 100, "AG", "A", None));
-        // 3 bp deletion
-        variants.push(make_variant("chr1", 200, "ACGT", "A", None));
-        // 8 bp deletion (HRD marker)
-        variants.push(make_variant("chr1", 300, "ACGTACGTA", "A", None));
+        let variants = [
+            make_variant("chr1", 100, "AG", "A", None),        // 1 bp deletion
+            make_variant("chr1", 200, "ACGT", "A", None),      // 3 bp deletion
+            make_variant("chr1", 300, "ACGTACGTA", "A", None), // 8 bp deletion (HRD marker)
+        ];
         let result = compute_hrd_score(&variants);
         assert_eq!(result.total_indels, 3);
         assert!((result.del_1bp_frac - 1.0 / 3.0).abs() < 1e-9);
         assert!((result.del_6_50bp_frac - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    fn refs(seq: &str) -> RefSeqs {
+        RefSeqs::from([("chr1".to_string(), seq.as_bytes().to_vec())])
+    }
+
+    #[test]
+    fn microhomology_follows_the_cosmic_definition() {
+        // Deleted GTTAC followed by GTCC: 2 bp homology at the right junction.
+        assert_eq!(microhomology_length(b"GTTAC", b"AAAA", b"GTCC"), 2);
+        // Deleted GTTAC preceded by ..AC: 2 bp homology at the left junction.
+        assert_eq!(microhomology_length(b"GTTAC", b"GGAC", b"CCCC"), 2);
+        // Tandem repeat contraction is slippage, not microhomology.
+        assert_eq!(microhomology_length(b"AT", b"CGAT", b"ATGG"), 0);
+        // The former implementation compared the opposite ends and called this 1.
+        assert_eq!(microhomology_length(b"GTTAC", b"AAAG", b"TTTT"), 0);
+    }
+
+    #[test]
+    fn hrd_with_reference_counts_microhomology_deletions() {
+        // ref: A GTTAC GTCC...   delete GTTAC (anchor A at pos 1)
+        let r = refs("AGTTACGTCCTTTT");
+        let v = [make_variant("chr1", 1, "AGTTAC", "A", None)];
+        let h = compute_hrd_score_with_reference(&v, &r);
+        assert!((h.del_with_mh_frac - 1.0).abs() < 1e-12);
+        assert!(h.reference_used);
+    }
+
+    #[test]
+    fn symbolic_and_multiallelic_alts_do_not_count_as_indels() {
+        let v = [
+            make_variant("chr1", 1, "A", "G,T", None),
+            make_variant("chr1", 2, "A", "<DEL>", None),
+            make_variant("chr1", 3, "A", "<INS:ME:ALU>", None),
+        ];
+        assert_eq!(compute_msi(&v).total_indels, 0);
+        assert_eq!(compute_hrd_score(&v).total_indels, 0);
+    }
+
+    #[test]
+    fn msi_rule_uses_repeat_context_and_rate() {
+        //            0123456789
+        let r = refs("GCAAAAAAGCTGATATATATCG");
+        let in_run = make_variant("chr1", 2, "CA", "C", None); // 6xA run
+        let ins_at = make_variant("chr1", 12, "G", "GAT", None); // (AT)4
+        let unique = make_variant("chr1", 9, "GC", "G", None);
+        let v = [in_run, ins_at, unique];
+        let m = compute_msi_with_reference(&v, &r, 5.0, false);
+        assert_eq!(m.repeat_indels, Some(2));
+        assert_eq!(m.msi_class, "MSI-H"); // 0.4 per Mb
+        assert_eq!(compute_msi_with_reference(&v, &r, 6.0, false).msi_class, "MSS");
+        assert_eq!(compute_msi_with_reference(&v, &r, 5.0, true).msi_class, "INDETERMINATE");
+    }
+
+    #[test]
+    fn germline_scale_burden_is_not_called_tmb_high() {
+        assert_eq!(compute_tmb(4_000_000, 2800.0, "WGS").tmb_class, "INDETERMINATE");
+        assert_eq!(compute_tmb(1_000, 35.0, "WES").tmb_class, "TMB-H");
+        assert_eq!(compute_tmb(1_000, 0.0, "bad").tmb, 0.0);
+    }
+
+    #[test]
+    fn kataegis_ignores_indels() {
+        let snvs: Vec<_> = (0..6).map(|i| make_variant("chr1", 100 + i * 50, "C", "T", None)).collect();
+        assert_eq!(detect_kataegis(&snvs).len(), 1);
+        assert_eq!(detect_kataegis(&snvs)[0].dominant_change, "C>T");
+        let indels: Vec<_> = (0..6).map(|i| make_variant("chr1", 100 + i * 50, "CA", "C", None)).collect();
+        assert!(detect_kataegis(&indels).is_empty());
     }
 
     #[test]

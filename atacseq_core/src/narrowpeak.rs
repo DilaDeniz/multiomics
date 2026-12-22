@@ -1,39 +1,22 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use memmap2::{Advice, Mmap, MmapOptions};
 
+use biomics_core::open_input;
 use biomics_core::parse::{parse_f64, parse_u64, ByteLines, TabFields};
 
 use crate::types::AtacPeak;
 
 /// Parse an ENCODE narrowPeak file and return a `Vec<AtacPeak>`.
 ///
-/// The file is memory-mapped with `MADV_SEQUENTIAL` for efficient sequential
-/// reads. Lines beginning with `#`, `track`, or `browser` are skipped.
+/// Plain and gzip-compressed files are accepted. Lines beginning with `#`, `track`, or `browser` are skipped.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be opened or memory-mapped. Individual
+/// Returns an error if the file cannot be read. Individual
 /// malformed lines are logged as warnings and skipped rather than aborting.
 pub fn parse_narrowpeak(path: &Path) -> Result<Vec<AtacPeak>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("cannot open narrowPeak file: {}", path.display()))?;
-
-    // Safety: the file is opened read-only; we do not mutate the mapping.
-    let mmap: Mmap = unsafe {
-        MmapOptions::new()
-            .map(&file)
-            .with_context(|| format!("cannot mmap narrowPeak file: {}", path.display()))?
-    };
-
-    // Advise the kernel that we will read sequentially so it can pre-fetch.
-    if let Err(e) = mmap.advise(Advice::Sequential) {
-        log::debug!("madvise(SEQUENTIAL) failed (non-fatal): {}", e);
-    }
-
-    let data: &[u8] = &mmap;
-
+    let data = open_input(path)?;
     if data.is_empty() {
         return Ok(Vec::new());
     }
@@ -41,7 +24,7 @@ pub fn parse_narrowpeak(path: &Path) -> Result<Vec<AtacPeak>> {
     // Heuristic: one line ≈ 80 bytes in a typical narrowPeak file.
     let mut peaks = Vec::with_capacity(data.len() / 80);
 
-    for (line_no, line) in ByteLines::new(data).enumerate() {
+    for (line_no, line) in ByteLines::new(&data).enumerate() {
         // Skip blank lines and comment / track-definition headers.
         if line.is_empty()
             || line.starts_with(b"#")

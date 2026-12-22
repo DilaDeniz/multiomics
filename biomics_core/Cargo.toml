@@ -18,9 +18,11 @@ serde             = { workspace = true }
 log               = { workspace = true }
 aho-corasick      = { workspace = true }
 memchr            = { workspace = true }
-fast-float        = { workspace = true }
+fast-float2       = { workspace = true }
 itoa              = { workspace = true }
 ryu               = { workspace = true }
+memmap2           = { workspace = true }
+flate2            = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

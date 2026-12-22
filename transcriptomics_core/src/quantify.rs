@@ -1,20 +1,18 @@
 //! Gene quantification: parse GTF/GFF3 annotations and count BAM reads per gene.
 //!
-//! Implements a featureCounts-style sweep-line algorithm using binary search
-//! into a position-sorted gene interval list.
+//! Follows the "union" rule of htseq-count on exons.
 //!
 //! # Reference
-//! Liao Y, Smyth GK, Shi W (2014) featureCounts: an efficient general purpose
-//! program for assigning sequence reads to genomic features. Bioinformatics
-//! 30(7):923–930.
+//! Anders S, Pyl PT, Huber W (2015) HTSeq — a Python framework to work with
+//! high-throughput sequencing data. Bioinformatics 31(2):166–169.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
+use biomics_core::normalize_chrom;
 use biomics_core::parse::{ByteLines, TabFields};
 
 // ── Public types ──────────────────────────────────────────────────────────────
@@ -28,152 +26,133 @@ pub struct GeneInterval {
     pub gene_id: String,
     pub gene_name: Option<String>,
     pub strand: u8, // b'+' or b'-'
+    /// Merged exons, sorted; the whole gene when no exon is annotated.
+    pub exons: Vec<(u64, u64)>,
 }
 
 /// Summary statistics for a gene quantification run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuantSummary {
+    /// Usable fragments in the BAM file.
     pub total_reads: u64,
     pub assigned_reads: u64,
     pub assignment_rate: f64,
+    pub ambiguous_reads: u64,
+    pub no_feature_reads: u64,
     pub n_genes_detected: u64,
     pub top_genes: Vec<(String, u64)>,
 }
 
 // ── GTF / GFF3 parser ─────────────────────────────────────────────────────────
 
-/// Parse a GTF (gene_biotype=protein_coding) or GFF3 annotation file.
-///
-/// Only "gene" and "exon" feature records are retained. Returns one
-/// [`GeneInterval`] per gene, merging all exon spans into a single interval
-/// spanning from the leftmost exon start to the rightmost exon end.
-///
-/// Reads via a memory-mapped file for zero-copy performance.
+/// Parse a GTF or GFF3 annotation file (plain or `.gz`).
 pub fn parse_gtf(path: &Path) -> Result<Vec<GeneInterval>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("cannot open annotation file: {}", path.display()))?;
-    // SAFETY: We do not modify the file while it is mapped.
-    let mmap = unsafe { Mmap::map(&file) }
-        .with_context(|| format!("cannot mmap annotation file: {}", path.display()))?;
-
-    parse_gtf_bytes(&mmap)
+    let data = biomics_core::open_input(path)?;
+    let genes = parse_gtf_bytes(&data)?;
+    anyhow::ensure!(!genes.is_empty(), "no gene or exon record in annotation '{}'", path.display());
+    Ok(genes)
 }
 
 /// Parse GTF/GFF3 from an in-memory byte slice (also used by unit tests).
 pub fn parse_gtf_bytes(data: &[u8]) -> Result<Vec<GeneInterval>> {
-    // Detect format from the first non-comment line: GFF3 uses "##gff-version".
-    let is_gff3 = ByteLines::new(data)
-        .find(|l| !l.is_empty())
-        .map(|l| l.starts_with(b"##gff-version"))
-        .unwrap_or(false);
-
-    // gene_id → (chrom, min_start, max_end, gene_name, strand)
-    let mut genes: HashMap<String, (String, u64, u64, Option<String>, u8)> = HashMap::new();
+    // GFF3 links exons to genes through their transcripts.
+    let mut parent: HashMap<String, String> = HashMap::new();
+    let mut genes: HashMap<String, GeneInterval> = HashMap::new();
+    // (parent id, chromosome, interval, strand) of GFF3 exons
+    let mut orphans: Vec<(String, String, (u64, u64), u8)> = Vec::new();
 
     for line in ByteLines::new(data) {
         if line.is_empty() || line[0] == b'#' {
             continue;
         }
-
-        let mut fields = TabFields::new(line);
-        let chrom = match fields.next() {
-            Some(c) => std::str::from_utf8(c).unwrap_or("?").to_owned(),
-            None => continue,
-        };
-        let _source = fields.next();
-        let feature = match fields.next() {
-            Some(f) => f,
-            None => continue,
-        };
-
-        // Only keep gene and exon records.
-        if feature != b"gene" && feature != b"exon" {
+        let fields: Vec<&str> = TabFields::new(line).map(|f| std::str::from_utf8(f).unwrap_or("")).collect();
+        let [chrom, _, feature, start, end, _, strand, _, attrs, ..] = fields[..] else { continue };
+        // 1-based inclusive → 0-based half-open.
+        let (Ok(start), Ok(end)) = (start.parse::<u64>(), end.parse::<u64>()) else { continue };
+        if start == 0 || end < start {
             continue;
         }
+        let span = (start - 1, end);
+        let strand = if strand == "-" { b'-' } else { b'+' };
 
-        let start_bytes = match fields.next() {
-            Some(s) => s,
-            None => continue,
-        };
-        let end_bytes = match fields.next() {
-            Some(e) => e,
-            None => continue,
-        };
-        let _score = fields.next();
-        let strand_field = fields.next().unwrap_or(b".");
-        let strand = if strand_field.first() == Some(&b'-') {
-            b'-'
-        } else {
-            b'+'
-        };
-
-        // GTF positions are 1-based inclusive; convert to 0-based half-open.
-        let start_1based: u64 = std::str::from_utf8(start_bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let end_1based: u64 = std::str::from_utf8(end_bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-
-        if start_1based == 0 || end_1based == 0 {
+        let gtf = attrs.contains('"');
+        // Ensembl GFF3 also uses "ncRNA_gene" and "pseudogene".
+        let feature = if !gtf && feature.ends_with("gene") { "gene" } else { feature };
+        let (gene_id, gene_name) = if gtf { parse_gtf_attrs(attrs) } else { parse_gff3_attrs(attrs) };
+        if !gtf && feature != "gene" {
+            let id = gff3_value(attrs, "ID");
+            let parents = gff3_value(attrs, "Parent");
+            match (feature, id, parents) {
+                ("exon", _, Some(p)) => {
+                    let first = p.split(',').next().unwrap_or(p);
+                    orphans.push((first.to_owned(), chrom.to_owned(), span, strand));
+                }
+                (_, Some(id), Some(p)) => {
+                    parent.insert(id.to_owned(), p.to_owned());
+                }
+                _ => {}
+            }
             continue;
         }
-        let start_0 = start_1based.saturating_sub(1);
-        let end_0 = end_1based; // half-open
-
-        // Skip remaining tab fields to reach the attributes column (col 9).
-        let _frame = fields.next();
-        let attrs_bytes = match fields.next() {
-            Some(a) => a,
-            None => continue,
-        };
-
-        let (gene_id, gene_name) = if is_gff3 {
-            parse_gff3_attrs(attrs_bytes)
-        } else {
-            parse_gtf_attrs(attrs_bytes)
-        };
-
-        let gene_id = match gene_id {
-            Some(id) => id,
-            None => continue,
-        };
-
-        let entry = genes
-            .entry(gene_id.clone())
-            .or_insert_with(|| (chrom.clone(), start_0, end_0, gene_name.clone(), strand));
-
-        // Merge: expand the interval to cover this record.
-        if start_0 < entry.1 {
-            entry.1 = start_0;
+        let Some(gene_id) = gene_id.filter(|_| feature == "gene" || feature == "exon") else { continue };
+        if !gtf {
+            // Children refer to the ID, which need not be the gene_id.
+            if let Some(id) = gff3_value(attrs, "ID").filter(|id| *id != gene_id) {
+                parent.insert(id.to_owned(), gene_id.clone());
+            }
         }
-        if end_0 > entry.2 {
-            entry.2 = end_0;
+        let gene = genes.entry(gene_id.clone()).or_insert_with(|| GeneInterval {
+            chrom: chrom.to_owned(),
+            start: span.0,
+            end: span.1,
+            gene_id,
+            gene_name: None,
+            strand,
+            exons: Vec::new(),
+        });
+        // The PAR genes occur on X and Y under one id; keep the first copy.
+        if gene.chrom != chrom {
+            continue;
         }
-        if entry.3.is_none() {
-            entry.3 = gene_name;
+        gene.start = gene.start.min(span.0);
+        gene.end = gene.end.max(span.1);
+        if gene.gene_name.is_none() {
+            gene.gene_name = gene_name;
+        }
+        if feature == "exon" {
+            gene.exons.push(span);
         }
     }
 
-    let mut intervals: Vec<GeneInterval> = genes
-        .into_iter()
-        .map(
-            |(gene_id, (chrom, start, end, gene_name, strand))| GeneInterval {
-                chrom,
-                start,
-                end,
-                gene_id,
-                gene_name,
-                strand,
-            },
-        )
-        .collect();
+    for (mut id, chrom, span, strand) in orphans {
+        for _ in 0..4 {
+            match parent.get(&id) {
+                Some(p) if !genes.contains_key(&id) => id = p.clone(),
+                _ => break,
+            }
+        }
+        if let Some(g) = genes.get_mut(&id).filter(|g| g.chrom == chrom && g.strand == strand) {
+            g.exons.push(span);
+        }
+    }
 
-    // Sort by (chrom, start) for binary-search read counting.
-    intervals.sort_unstable_by(|a, b| a.chrom.cmp(&b.chrom).then(a.start.cmp(&b.start)));
-
+    let mut intervals: Vec<GeneInterval> = genes.into_values().collect();
+    for g in &mut intervals {
+        g.exons.sort_unstable();
+        g.exons.dedup_by(|next, prev| {
+            let overlap = next.0 <= prev.1;
+            if overlap {
+                prev.1 = prev.1.max(next.1);
+            }
+            overlap
+        });
+        if g.exons.is_empty() {
+            g.exons.push((g.start, g.end));
+        }
+    }
+    intervals.sort_unstable_by(|a, b| {
+        (&a.chrom, a.start, &a.gene_id).cmp(&(&b.chrom, b.start, &b.gene_id))
+    });
     Ok(intervals)
 }
 
@@ -181,8 +160,7 @@ pub fn parse_gtf_bytes(data: &[u8]) -> Result<Vec<GeneInterval>> {
 
 /// Parse GTF attribute string: `key "value"; key2 "value2"; …`
 /// Returns (gene_id, gene_name).
-fn parse_gtf_attrs(attrs: &[u8]) -> (Option<String>, Option<String>) {
-    let text = std::str::from_utf8(attrs).unwrap_or("");
+fn parse_gtf_attrs(text: &str) -> (Option<String>, Option<String>) {
     let mut gene_id: Option<String> = None;
     let mut gene_name: Option<String> = None;
 
@@ -201,28 +179,18 @@ fn parse_gtf_attrs(attrs: &[u8]) -> (Option<String>, Option<String>) {
     (gene_id, gene_name)
 }
 
-/// Parse GFF3 attribute string: `key=value;key2=value2;…`
-/// Returns (gene_id, gene_name).
-fn parse_gff3_attrs(attrs: &[u8]) -> (Option<String>, Option<String>) {
-    let text = std::str::from_utf8(attrs).unwrap_or("");
-    let mut gene_id: Option<String> = None;
-    let mut gene_name: Option<String> = None;
+fn gff3_value<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    attrs
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, v)| *k == key && !v.is_empty())
+        .map(|(_, v)| v)
+}
 
-    for part in text.split(';') {
-        if let Some((key, val)) = part.split_once('=') {
-            let key = key.trim();
-            let val = val.trim();
-            if key == "gene_id" || key == "ID" || key == "gene" {
-                if gene_id.is_none() {
-                    gene_id = Some(val.to_owned());
-                }
-            } else if (key == "gene_name" || key == "Name") && gene_name.is_none() {
-                gene_name = Some(val.to_owned());
-            }
-        }
-    }
-
-    (gene_id, gene_name)
+/// Gene id and name from GFF3 attributes: `key=value;key2=value2;…`
+fn parse_gff3_attrs(attrs: &str) -> (Option<String>, Option<String>) {
+    let first = |keys: &[&str]| keys.iter().find_map(|k| gff3_value(attrs, k)).map(str::to_owned);
+    (first(&["gene_id", "ID", "gene"]), first(&["gene_name", "Name", "gene"]))
 }
 
 /// Extract the quoted value from a GTF attribute fragment like ` "TP53"`.
@@ -241,163 +209,215 @@ fn extract_quoted_value(s: &str) -> Option<String> {
 
 // ── Read counting ─────────────────────────────────────────────────────────────
 
-/// Count reads per gene from a sorted BAM file using a sweep-line algorithm.
+/// Which strand a read (or the first read of a pair) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strandedness {
+    #[default]
+    Unstranded,
+    /// Reads have the orientation of the gene (e.g. ligation protocols).
+    Forward,
+    /// Reads are antisense to the gene (e.g. dUTP, TruSeq Stranded).
+    Reverse,
+}
+
+/// Reads per gene, with what happened to the remaining reads.
+#[derive(Debug, Clone, Default)]
+pub struct GeneCounts {
+    /// Every annotated gene, including those without reads.
+    pub counts: ahash::AHashMap<String, u64>,
+    /// Primary, non-duplicate fragments above the MAPQ threshold.
+    pub total: u64,
+    /// Overlapping exons of more than one gene.
+    pub ambiguous: u64,
+    /// Overlapping no exon.
+    pub no_feature: u64,
+}
+
+/// Exons of all genes on one chromosome, sorted by start.
+struct ExonIndex<'a> {
+    /// (start, end, gene index)
+    exons: Vec<(u64, u64, usize)>,
+    /// Largest end among `exons[..=i]`; bounds the backward search.
+    max_end: Vec<u64>,
+    genes: &'a [GeneInterval],
+}
+
+impl<'a> ExonIndex<'a> {
+    fn build(genes: &'a [GeneInterval]) -> HashMap<&'a str, Self> {
+        let mut by_chrom: HashMap<&str, Self> = HashMap::new();
+        for (i, g) in genes.iter().enumerate() {
+            by_chrom
+                .entry(normalize_chrom(&g.chrom))
+                .or_insert_with(|| Self { exons: Vec::new(), max_end: Vec::new(), genes })
+                .exons
+                .extend(g.exons.iter().map(|&(s, e)| (s, e, i)));
+        }
+        for index in by_chrom.values_mut() {
+            index.exons.sort_unstable();
+            index.max_end = index
+                .exons
+                .iter()
+                .scan(0, |m, e| {
+                    *m = e.1.max(*m);
+                    Some(*m)
+                })
+                .collect();
+        }
+        by_chrom
+    }
+
+    /// Add the genes with an exon overlapping `start..end` on a fitting strand.
+    fn overlapping(&self, (start, end): (u64, u64), strand: Option<u8>, hits: &mut Vec<usize>) {
+        let mut i = self.exons.partition_point(|e| e.0 < end);
+        while i > 0 && self.max_end[i - 1] > start {
+            i -= 1;
+            let (_, exon_end, gene) = self.exons[i];
+            if exon_end > start
+                && strand.is_none_or(|s| self.genes[gene].strand == s)
+                && !hits.contains(&gene)
+            {
+                hits.push(gene);
+            }
+        }
+    }
+}
+
+/// Count fragments per gene in a BAM file (no index or sorting required).
 ///
-/// For each BAM record the algorithm performs a binary search into the
-/// position-sorted `genes` slice to find candidate overlapping genes, then
-/// checks exact overlap. Each read is assigned to at most one gene (the first
-/// overlapping gene found).
-///
-/// # Arguments
-/// * `bam_path`    – Path to a coordinate-sorted BAM file (index not required).
-/// * `genes`       – Sorted gene interval list (output of [`parse_gtf`]).
-/// * `strandedness` – `"unstranded"`, `"forward"`, or `"reverse"`.
-/// * `min_mapq`    – Minimum MAPQ; reads below this threshold are skipped.
-///
-/// Returns a map of `gene_id → read count`.
+/// The rules are those of htseq-count's "union" mode: a fragment counts for a
+/// gene when its aligned blocks touch exons of that gene and of no other gene.
+/// Introns skipped by the alignment do not count as overlap. A mapped pair is
+/// counted once, by its first read. Chromosome names match with or without
+/// the `chr` prefix.
 pub fn count_reads(
     bam_path: &Path,
     genes: &[GeneInterval],
-    strandedness: &str,
+    strandedness: Strandedness,
     min_mapq: u8,
-) -> Result<ahash::AHashMap<String, u64>> {
+) -> Result<GeneCounts> {
     use noodles_bam as bam;
 
     let mut reader = bam::io::reader::Builder
         .build_from_path(bam_path)
         .with_context(|| format!("cannot open BAM file: {}", bam_path.display()))?;
-
     let header = reader.read_header().context("failed to read BAM header")?;
 
-    // Build chrom index → name table from header.
-    let chrom_names: Vec<String> = header
+    let index = ExonIndex::build(genes);
+    let chroms: Vec<Option<&ExonIndex>> = header
         .reference_sequences()
         .iter()
-        .map(|(name, _)| name.to_string())
+        .map(|(name, _)| index.get(normalize_chrom(&name.to_string())))
         .collect();
+    anyhow::ensure!(
+        genes.is_empty() || chroms.iter().any(Option::is_some),
+        "the BAM file and the annotation share no chromosome name"
+    );
 
-    let mut counts: ahash::AHashMap<String, u64> = ahash::AHashMap::new();
-
-    // Pre-populate with all gene IDs so every gene appears in the output.
-    for g in genes {
-        counts.entry(g.gene_id.clone()).or_insert(0);
-    }
-
+    let mut per_gene = vec![0u64; genes.len()];
+    let mut out = GeneCounts::default();
+    let mut hits = Vec::new();
     for result in reader.record_bufs(&header) {
         let record = result.context("failed to read BAM record")?;
-
         let flags = record.flags();
         if flags.is_unmapped()
             || flags.is_secondary()
             || flags.is_supplementary()
             || flags.is_duplicate()
+            || (flags.is_segmented() && flags.is_last_segment() && !flags.is_mate_unmapped())
+            || record.mapping_quality().map_or(0, |m| m.get()) < min_mapq
         {
             continue;
         }
-
-        let mapq = record.mapping_quality().map(|m| m.get()).unwrap_or(0);
-        if mapq < min_mapq {
+        let (Some(ref_id), Some(start)) = (record.reference_sequence_id(), record.alignment_start())
+        else {
             continue;
+        };
+        out.total += 1;
+
+        // The second read of a pair is antisense to the first.
+        let read_minus = flags.is_reverse_complemented()
+            != (flags.is_segmented() && flags.is_last_segment());
+        let strand = match strandedness {
+            Strandedness::Unstranded => None,
+            Strandedness::Forward => Some(if read_minus { b'-' } else { b'+' }),
+            Strandedness::Reverse => Some(if read_minus { b'+' } else { b'-' }),
+        };
+
+        hits.clear();
+        if let Some(Some(exons)) = chroms.get(ref_id) {
+            for block in aligned_blocks(usize::from(start) as u64 - 1, record.cigar()) {
+                exons.overlapping(block, strand, &mut hits);
+            }
         }
-
-        let ref_id = match record.reference_sequence_id() {
-            Some(id) => id,
-            None => continue,
-        };
-        let chrom = match chrom_names.get(ref_id) {
-            Some(c) => c.as_str(),
-            None => continue,
-        };
-
-        // noodles Position is 1-based; convert to 0-based.
-        let read_start: u64 = match record.alignment_start() {
-            Some(pos) => usize::from(pos) as u64 - 1,
-            None => continue,
-        };
-        let read_len: u64 = record.cigar().alignment_span() as u64;
-        if read_len == 0 {
-            continue;
-        }
-        let read_end = read_start + read_len; // exclusive
-
-        let is_rev = flags.is_reverse_complemented();
-
-        // Binary search: find the leftmost gene whose start < read_end
-        // and whose end > read_start (i.e., overlaps the read).
-        let lo = genes.partition_point(|g| {
-            g.chrom.as_str() < chrom || (g.chrom == chrom && g.end <= read_start)
-        });
-        let hi = genes.partition_point(|g| {
-            g.chrom.as_str() < chrom || (g.chrom == chrom && g.start < read_end)
-        });
-
-        for gene in &genes[lo..hi] {
-            if gene.chrom != chrom {
-                break;
-            }
-            // Overlap check: gene.start < read_end && gene.end > read_start
-            if gene.start >= read_end || gene.end <= read_start {
-                continue;
-            }
-
-            // Strandedness filter.
-            let passes_strand = match strandedness {
-                "forward" => (gene.strand == b'+') != is_rev,
-                "reverse" => (gene.strand == b'+') == is_rev,
-                _ => true, // unstranded
-            };
-            if !passes_strand {
-                continue;
-            }
-
-            *counts.entry(gene.gene_id.clone()).or_insert(0) += 1;
-            break; // assign to the first overlapping gene only
+        match hits[..] {
+            [] => out.no_feature += 1,
+            [gene] => per_gene[gene] += 1,
+            _ => out.ambiguous += 1,
         }
     }
 
-    Ok(counts)
+    out.counts = genes.iter().zip(per_gene).map(|(g, n)| (g.gene_id.clone(), n)).collect();
+    Ok(out)
 }
 
-/// Parse a GTF/GFF3 annotation and count reads in a BAM file.
+/// Reference intervals (0-based, half-open) covered by aligned bases.
+fn aligned_blocks(start: u64, cigar: &noodles_sam::alignment::record_buf::Cigar) -> Vec<(u64, u64)> {
+    use noodles_sam::alignment::record::cigar::op::Kind;
+
+    let mut blocks = Vec::new();
+    let mut pos = start;
+    for op in cigar.as_ref() {
+        let len = op.len() as u64;
+        match op.kind() {
+            Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
+                blocks.push((pos, pos + len));
+                pos += len;
+            }
+            Kind::Deletion | Kind::Skip => pos += len,
+            _ => {}
+        }
+    }
+    blocks
+}
+
+/// Parse a GTF/GFF3 annotation and count the fragments of a BAM file.
 ///
-/// Convenience wrapper around [`parse_gtf`] + [`count_reads`].
+/// Fragments with a mapping quality below `min_mapq` are ignored.
 pub fn quantify(
     bam_path: &Path,
     gtf_path: &Path,
-    strandedness: &str,
+    strandedness: Strandedness,
     min_mapq: u8,
-) -> Result<ahash::AHashMap<String, u64>> {
+) -> Result<(Vec<GeneInterval>, GeneCounts)> {
     let genes = parse_gtf(gtf_path)?;
-    count_reads(bam_path, &genes, strandedness, min_mapq)
+    let counts = count_reads(bam_path, &genes, strandedness, min_mapq)?;
+    Ok((genes, counts))
 }
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 
-/// Build a [`QuantSummary`] from a counts map and the total read count.
-pub fn summarize_quant(counts: &ahash::AHashMap<String, u64>, total_reads: u64) -> QuantSummary {
-    let assigned_reads: u64 = counts.values().sum();
-    let assignment_rate = if total_reads > 0 {
-        assigned_reads as f64 / total_reads as f64
-    } else {
-        0.0
-    };
-    let n_genes_detected = counts.values().filter(|&&c| c > 0).count() as u64;
-
-    // Top 20 genes by count.
-    let mut sorted: Vec<(String, u64)> = counts
+/// Build a [`QuantSummary`]; `genes` supplies the gene names.
+pub fn summarize_quant(genes: &[GeneInterval], counts: &GeneCounts) -> QuantSummary {
+    let mut top: Vec<(String, u64)> = genes
         .iter()
-        .filter(|(_, &c)| c > 0)
-        .map(|(k, &v)| (k.clone(), v))
+        .filter_map(|g| {
+            let n = *counts.counts.get(&g.gene_id)?;
+            (n > 0).then(|| (g.gene_name.clone().unwrap_or_else(|| g.gene_id.clone()), n))
+        })
         .collect();
-    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    sorted.truncate(20);
+    let n_genes_detected = top.len() as u64;
+    let assigned_reads: u64 = top.iter().map(|t| t.1).sum();
+    top.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(20);
 
     QuantSummary {
-        total_reads,
+        total_reads: counts.total,
         assigned_reads,
-        assignment_rate,
+        assignment_rate: assigned_reads as f64 / counts.total.max(1) as f64,
+        ambiguous_reads: counts.ambiguous,
+        no_feature_reads: counts.no_feature,
         n_genes_detected,
-        top_genes: sorted,
+        top_genes: top,
     }
 }
 
@@ -447,43 +467,92 @@ chr2\tENSEMBL\tgene\t5001\t6000\t.\t-\t.\tgene_id \"ENSG00000002\"; gene_name \"
     }
 
     #[test]
-    fn count_reads_empty() {
-        // With an empty gene list, every read must be unassigned → total count = 0.
-        let empty_genes: Vec<GeneInterval> = Vec::new();
-        let counts: ahash::AHashMap<String, u64> = ahash::AHashMap::new();
+    fn gff3_exons_reach_their_gene_through_the_transcript() {
+        let gff = b"##gff-version 3\n\
+1\tE\tgene\t101\t900\t.\t+\t.\tID=gene:G1;Name=ABC;gene_id=G1\n\
+1\tE\tmRNA\t101\t900\t.\t+\t.\tID=transcript:T1;Parent=gene:G1\n\
+1\tE\texon\t101\t200\t.\t+\t.\tParent=transcript:T1\n\
+1\tE\texon\t801\t900\t.\t+\t.\tParent=transcript:T1\n";
+        let genes = parse_gtf_bytes(gff).unwrap();
+        assert_eq!(genes.len(), 1);
+        assert_eq!((genes[0].gene_id.as_str(), genes[0].gene_name.as_deref()), ("G1", Some("ABC")));
+        assert_eq!(genes[0].exons, [(100, 200), (800, 900)]);
+    }
 
-        // Without a real BAM we cannot call count_reads, so we verify the gene
-        // pre-population: with no genes the returned map should be empty.
-        for g in &empty_genes {
-            let _ = &g.gene_id; // suppress unused warning
+    /// Reads as (flags, 1-based start, CIGAR).
+    fn count(gtf: &str, reads: &[(u16, usize, &str)], s: Strandedness, name: &str) -> GeneCounts {
+        use noodles_sam::{self as sam, alignment::io::Write as _};
+        let mut text = String::from("@SQ\tSN:1\tLN:100000\n");
+        for (i, (flags, pos, cigar)) in reads.iter().enumerate() {
+            let mate = if flags & 1 != 0 { "=\t500\t0" } else { "*\t0\t0" };
+            text += &format!("r{i}\t{flags}\t1\t{pos}\t60\t{cigar}\t{mate}\t*\t*\n");
         }
-        // The map is empty when there are no genes.
-        assert_eq!(counts.len(), 0);
+        let mut reader = sam::io::Reader::new(text.as_bytes());
+        let header = reader.read_header().unwrap();
+        let path = std::env::temp_dir().join(format!("multiomics_quant_{name}_{}.bam", std::process::id()));
+        let mut writer = noodles_bam::io::writer::Builder.build_from_path(&path).unwrap();
+        writer.write_header(&header).unwrap();
+        for r in reader.record_bufs(&header) {
+            writer.write_alignment_record(&header, &r.unwrap()).unwrap();
+        }
+        writer.try_finish().unwrap();
+        let out = count_reads(&path, &parse_gtf_bytes(gtf.as_bytes()).unwrap(), s, 10).unwrap();
+        std::fs::remove_file(path).unwrap();
+        out
+    }
 
-        // Verify summarize_quant correctly reports 0 assigned reads.
-        let summary = summarize_quant(&counts, 1000);
-        assert_eq!(summary.assigned_reads, 0);
-        assert_eq!(summary.n_genes_detected, 0);
-        assert_eq!(summary.assignment_rate, 0.0);
+    fn exon(gene: &str, start: u64, end: u64, strand: char) -> String {
+        format!("chr1\tx\texon\t{start}\t{end}\t.\t{strand}\t.\tgene_id \"{gene}\";\n")
+    }
+
+    #[test]
+    fn only_aligned_bases_in_exons_count() {
+        // LONG spans everything; NESTED lies in its intron, AFTER starts late.
+        let gtf = exon("LONG", 101, 200, '+')
+            + &exon("LONG", 9001, 9100, '+')
+            + &exon("NESTED", 1001, 1100, '-')
+            + &exon("AFTER", 9051, 9200, '-');
+        let reads = [
+            (0, 1010, "50M"),            // NESTED, inside LONG's intron
+            (0, 9010, "30M"),            // LONG, after shorter genes have ended
+            (0, 171, "30M8800N20M"),     // LONG, spliced across NESTED
+            (0, 9060, "30M"),            // LONG or AFTER
+            (0, 5000, "50M"),            // intron
+            (1024, 1010, "50M"),         // duplicate
+        ];
+        let c = count(&gtf, &reads, Strandedness::Unstranded, "exons");
+        assert_eq!((c.counts["LONG"], c.counts["NESTED"], c.counts["AFTER"]), (2, 1, 0));
+        assert_eq!((c.total, c.ambiguous, c.no_feature), (5, 1, 1));
+    }
+
+    #[test]
+    fn strand_and_pairs_are_respected() {
+        let gtf = exon("PLUS", 101, 200, '+') + &exon("MINUS", 101, 200, '-');
+        // One pair (first read forward), then one reverse single read.
+        let reads = [(99, 110, "50M"), (147, 140, "50M"), (16, 110, "50M")];
+        let of = |s, name| {
+            let c = count(&gtf, &reads, s, name);
+            (c.counts["PLUS"], c.counts["MINUS"], c.ambiguous)
+        };
+        assert_eq!(of(Strandedness::Forward, "fwd"), (1, 1, 0));
+        assert_eq!(of(Strandedness::Reverse, "rev"), (1, 1, 0));
+        assert_eq!(of(Strandedness::Unstranded, "un"), (0, 0, 2));
+        let c = count(&gtf, &reads[..2], Strandedness::Reverse, "pair");
+        assert_eq!((c.counts["MINUS"], c.total), (1, 1));
     }
 
     #[test]
     fn quant_summary() {
-        let mut counts: ahash::AHashMap<String, u64> = ahash::AHashMap::new();
-        counts.insert("BRCA1".to_owned(), 300);
-        counts.insert("TP53".to_owned(), 200);
-        counts.insert("EGFR".to_owned(), 0);
-
-        let total = 1000u64;
-        let summary = summarize_quant(&counts, total);
-
-        assert_eq!(summary.total_reads, 1000);
-        assert_eq!(summary.assigned_reads, 500);
-        assert!((summary.assignment_rate - 0.5).abs() < 1e-10);
-        assert_eq!(summary.n_genes_detected, 2); // EGFR has 0 count
-        assert_eq!(summary.top_genes.len(), 2);
-        // Top gene should be BRCA1 (300 > 200).
-        assert_eq!(summary.top_genes[0].0, "BRCA1");
-        assert_eq!(summary.top_genes[0].1, 300);
+        let genes = parse_gtf_bytes(MINIMAL_GTF).unwrap();
+        let counts = GeneCounts {
+            counts: [("ENSG00000001".to_owned(), 300), ("ENSG00000002".to_owned(), 0)].into_iter().collect(),
+            total: 1000,
+            ambiguous: 100,
+            no_feature: 600,
+        };
+        let s = summarize_quant(&genes, &counts);
+        assert_eq!((s.total_reads, s.assigned_reads, s.n_genes_detected), (1000, 300, 1));
+        assert!((s.assignment_rate - 0.3).abs() < 1e-12);
+        assert_eq!(s.top_genes, [("BRCA1".to_owned(), 300)]);
     }
 }

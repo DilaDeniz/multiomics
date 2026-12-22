@@ -1,41 +1,36 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use epigenomics_core::EpigenomicsSummary;
-use genomics_core::GenomicsSummary;
-use transcriptomics_core::TranscriptomicsSummary;
+use transcriptomics_core::{significant_de, DeThresholds};
+
+use crate::Modalities;
 
 /// Classification of why a gene is flagged as paradoxical or multi-hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParadoxKind {
-    /// Gene has high CpG methylation (>70% mean at annotated sites) but is
-    /// actively expressed (mean TPM > 10). Promoter methylation should silence.
-    /// Possible: alternate promoter, enhancer bypass, NMD escape.
+    /// Mean methylation > 70 % at the annotated CpGs, yet mean TPM > 10. If the
+    /// CpGs lie in the promoter the gene should be silent; in the gene body
+    /// methylation accompanies transcription.
     MethylatedButExpressed,
 
-    /// Gene carries a high-quality variant (QUAL > 30) and is in the top 10%
-    /// expressed genes. Variant may affect a functionally active protein.
-    /// Possible: gain-of-function, dominant negative, haploinsufficiency.
+    /// High-impact variant in one of the 10 % most highly expressed genes.
+    /// Possible gain of function, dominant negative or haploinsufficiency.
     VariantInActiveGene,
 
-    /// Gene carries a high-quality variant but is very lowly expressed
-    /// (mean TPM < 1). Variant may have caused transcriptional silencing,
-    /// or the variant affects a tissue-specific gene not expressed here.
+    /// High-impact variant in a gene with mean TPM < 1: the variant may have
+    /// silenced it, or the gene is inactive in this tissue anyway.
     VariantInSilentGene,
 
-    /// Gene is significantly differentially expressed (|log2FC| > 2, padj < 0.05)
-    /// but has no high-impact variant detected → epigenetic or post-transcriptional
-    /// mechanism is the likely driver (e.g., promoter methylation, miRNA, splicing).
+    /// Strong differential expression without a high-impact variant, which
+    /// points to an epigenetic, regulatory or post-transcriptional cause.
     DifferentialWithoutVariant,
 
-    /// Gene has a high-impact variant but shows no differential expression
-    /// (|log2FC| < 0.5 when DE data is present). Variant may be a passenger
-    /// or compensated by the other allele.
+    /// High-impact variant without differential expression (|log2FC| < 0.5):
+    /// a passenger, or compensated by the other allele.
     VariantWithoutExpression,
 
-    /// Gene is abnormal in 2+ modalities simultaneously (any combination of
-    /// variant + expression change + methylation change). Based on the
-    /// Knudson two-hit hypothesis; these are highest-priority candidates.
+    /// Two or more of: high-impact variant, significant differential
+    /// expression, methylation > 70 %. Highest-priority candidates.
     MultiHit { n_modalities: u8 },
 }
 
@@ -60,118 +55,83 @@ pub struct ParadoxEvidence {
     pub n_modalities_hit: u8,
 }
 
-/// Detect multi-modal paradoxes across all three modality summaries.
+/// Detect multi-modal paradoxes.
 ///
-/// Returns a list of paradoxical genes sorted by priority:
-/// MultiHit first, then by number of modalities, then alphabetically.
-pub fn detect_paradoxes(
-    genomics: &GenomicsSummary,
-    transcr: &TranscriptomicsSummary,
-    epigen: &EpigenomicsSummary,
-) -> Vec<GeneParadox> {
-    // 1. Build set of high-impact variant genes
-    let variant_genes: HashSet<String> = genomics.high_impact_genes.iter().cloned().collect();
-
-    // Build a map from gene → max QUAL among high-impact variants
+/// Sorted by priority: multi-hit genes first (most modalities on top), then
+/// alphabetically.
+pub fn detect_paradoxes(m: &Modalities, de_cutoffs: &DeThresholds) -> Vec<GeneParadox> {
     let mut gene_max_qual: HashMap<&str, f32> = HashMap::new();
-    for v in &genomics.high_impact {
-        if let Some(ref g) = v.gene {
-            let entry = gene_max_qual.entry(g.as_str()).or_insert(0.0_f32);
-            if v.qual > *entry {
-                *entry = v.qual;
+    let mut variant_genes: HashSet<&str> = HashSet::new();
+    if let Some(g) = m.genomics {
+        variant_genes.extend(g.high_impact_genes.iter().map(String::as_str));
+        for v in &g.high_impact {
+            if let Some(gene) = &v.gene {
+                let q = gene_max_qual.entry(gene).or_insert(0.0);
+                *q = q.max(v.qual);
             }
         }
     }
+    // "No variant" is only evidence when the VCF names genes at all.
+    let variants_known = m.genomics.is_some_and(|g| !g.gene_variant_counts.is_empty());
 
-    // 2. Compute 90th-percentile TPM threshold from gene_stats
-    let mut all_means: Vec<f64> = transcr
-        .gene_stats
-        .values()
-        .map(|s| s.mean)
+    let no_stats = Default::default();
+    let gene_stats = m.transcriptomics.map_or(&no_stats, |t| &t.gene_stats);
+    let no_methylation = Default::default();
+    let meth_map = m.epigenomics.map_or(&no_methylation, |e| &e.gene_methylation);
+
+    // 90th percentile among expressed genes; meaningless for tiny matrices.
+    let mut expressed: Vec<f64> =
+        gene_stats.values().map(|s| s.mean).filter(|&t| t >= 1.0).collect();
+    expressed.sort_unstable_by(f64::total_cmp);
+    let p90_tpm = if expressed.len() >= 10 {
+        expressed[(0.9 * expressed.len() as f64) as usize]
+    } else {
+        f64::INFINITY
+    };
+
+    let de = m.transcriptomics.and_then(|t| t.diff_expr.as_deref()).unwrap_or_default();
+    // Without replicates a fold change alone is too weak to build on.
+    let tested = de.iter().any(|r| !r.padj.is_nan());
+    let de_sig: HashMap<&str, (f64, f64)> = if tested {
+        significant_de(de, de_cutoffs)
+            .into_iter()
+            .map(|r| (r.gene_id.as_str(), (r.log2_fold_change, r.padj)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let de_all: HashMap<&str, f64> = de
+        .iter()
+        .filter(|r| r.log2_fold_change.is_finite())
+        .map(|r| (r.gene_id.as_str(), r.log2_fold_change))
         .collect();
-    all_means.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p90_tpm = if all_means.len() < 10 {
-        // Use median if fewer than 10 genes
-        if all_means.is_empty() {
-            0.0
-        } else {
-            all_means[all_means.len() / 2]
-        }
-    } else {
-        let idx = (0.9 * all_means.len() as f64) as usize;
-        let idx = idx.min(all_means.len() - 1);
-        all_means[idx]
-    };
 
-    // 3. Build map of significantly DE genes: gene → DiffExprResult reference
-    // Criteria: padj < 0.05 && |log2FC| > 2.0 && !padj.is_nan()
-    let de_sig: HashMap<String, (f64, f64)> = if let Some(ref de) = transcr.diff_expr {
-        de.iter()
-            .filter(|r| {
-                !r.padj.is_nan()
-                    && r.padj < 0.05
-                    && r.log2_fold_change.abs() > 2.0
-            })
-            .map(|r| (r.gene_id.clone(), (r.log2_fold_change, r.padj)))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let all_genes: HashSet<&str> = variant_genes
+        .iter()
+        .copied()
+        .chain(gene_stats.keys().map(String::as_str))
+        .chain(meth_map.keys().map(String::as_str))
+        .collect();
 
-    // Also build a full DE map for VariantWithoutExpression check (|log2FC| < 0.5)
-    let de_all: HashMap<String, f64> = if let Some(ref de) = transcr.diff_expr {
-        de.iter()
-            .filter(|r| !r.log2_fold_change.is_nan())
-            .map(|r| (r.gene_id.clone(), r.log2_fold_change))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-
-    // 4. Methylation lookup
-    let meth_map = &epigen.gene_methylation;
-
-    // 5. Collect all genes across all data sources
-    let mut all_genes: HashSet<String> = HashSet::new();
-    for g in &genomics.high_impact_genes {
-        all_genes.insert(g.clone());
-    }
-    for g in transcr.gene_stats.keys() {
-        all_genes.insert(g.clone());
-    }
-    for g in de_sig.keys() {
-        all_genes.insert(g.clone());
-    }
-    for g in meth_map.keys() {
-        all_genes.insert(g.clone());
-    }
-
-    // 6. Collect all paradoxes
     let mut paradoxes: Vec<GeneParadox> = Vec::new();
-    // Track genes already flagged as MultiHit to avoid duplicates
-    let mut multi_hit_genes: HashSet<String> = HashSet::new();
 
-    for gene in &all_genes {
-        let mean_tpm = transcr.gene_stats.get(gene).map(|s| s.mean);
+    for gene in all_genes {
+        let mean_tpm = gene_stats.get(gene).map(|s| s.mean);
         let mean_meth = meth_map.get(gene).copied();
-        let max_qual = gene_max_qual.get(gene.as_str()).copied();
+        let max_qual = gene_max_qual.get(gene).copied();
+        let qual_note = match max_qual {
+            Some(q) if q > 0.0 => format!(" (QUAL={q:.0})"),
+            _ => String::new(),
+        };
         let in_variants = variant_genes.contains(gene);
         let de_result = de_sig.get(gene);
         let de_log2fc = de_result.map(|(l, _)| *l);
         let de_padj = de_result.map(|(_, p)| *p);
 
-        // Compute n_modalities for MultiHit
-        let mut n_modalities: u8 = 0;
-        if in_variants {
-            n_modalities += 1;
-        }
-        let tpm_active = mean_tpm.map(|t| t > 10.0).unwrap_or(false);
-        if tpm_active || de_result.is_some() {
-            n_modalities += 1;
-        }
-        if mean_meth.map(|m| m > 70.0).unwrap_or(false) {
-            n_modalities += 1;
-        }
+        // Being expressed is not an abnormality, so TPM alone does not count.
+        let n_modalities = u8::from(in_variants)
+            + u8::from(de_result.is_some())
+            + u8::from(mean_meth.is_some_and(|m| m > 70.0));
 
         let base_evidence = ParadoxEvidence {
             mean_tpm,
@@ -187,10 +147,10 @@ pub fn detect_paradoxes(
             if meth > 70.0 && tpm > 10.0 {
                 let summary = format!(
                     "{gene}: mean methylation={meth:.1}% but mean TPM={tpm:.1} \
-                     — promoter CpG methylation should silence expression",
+                     — unexpected if the annotated CpGs lie in the promoter",
                 );
                 paradoxes.push(GeneParadox {
-                    gene: gene.clone(),
+                    gene: gene.to_string(),
                     kind: ParadoxKind::MethylatedButExpressed,
                     evidence: base_evidence.clone(),
                     summary,
@@ -202,14 +162,12 @@ pub fn detect_paradoxes(
         if in_variants {
             if let Some(tpm) = mean_tpm {
                 if tpm >= p90_tpm {
-                    let pct_rank = 10u8; // top 10%
-                    let qual_str = max_qual.map(|q| format!("{q:.0}")).unwrap_or_else(|| ">30".to_string());
                     let summary = format!(
-                        "{gene}: high-impact variant (QUAL={qual_str}) in actively expressed gene \
-                         (TPM={tpm:.1}, top {pct_rank}%)",
+                        "{gene}: high-impact variant{qual_note} in one of the 10% most highly \
+                         expressed genes (TPM={tpm:.1})",
                     );
                     paradoxes.push(GeneParadox {
-                        gene: gene.clone(),
+                        gene: gene.to_string(),
                         kind: ParadoxKind::VariantInActiveGene,
                         evidence: base_evidence.clone(),
                         summary,
@@ -218,13 +176,13 @@ pub fn detect_paradoxes(
 
                 // VariantInSilentGene
                 if tpm < 1.0 {
-                    let qual_str = max_qual.map(|q| format!("{q:.0}")).unwrap_or_else(|| ">30".to_string());
                     let summary = format!(
-                        "{gene}: high-impact variant (QUAL={qual_str}) but gene is silenced \
-                         (mean TPM={tpm:.2}) — variant may have caused transcriptional silencing",
+                        "{gene}: high-impact variant{qual_note} but the gene is silent \
+                         (mean TPM={tpm:.2}) — loss caused by the variant, or a gene inactive in \
+                         this tissue",
                     );
                     paradoxes.push(GeneParadox {
-                        gene: gene.clone(),
+                        gene: gene.to_string(),
                         kind: ParadoxKind::VariantInSilentGene,
                         evidence: base_evidence.clone(),
                         summary,
@@ -235,14 +193,14 @@ pub fn detect_paradoxes(
 
         // DifferentialWithoutVariant
         if let Some((lfc, pj)) = de_result {
-            if !in_variants {
+            if variants_known && !in_variants {
                 let summary = format!(
                     "{gene}: |log2FC|={lfc:.2} (padj={pj:.2e}) but no high-impact variant detected \
                      — epigenetic or post-transcriptional driver likely",
                     lfc = lfc.abs(),
                 );
                 paradoxes.push(GeneParadox {
-                    gene: gene.clone(),
+                    gene: gene.to_string(),
                     kind: ParadoxKind::DifferentialWithoutVariant,
                     evidence: base_evidence.clone(),
                     summary,
@@ -251,18 +209,17 @@ pub fn detect_paradoxes(
         }
 
         // VariantWithoutExpression: gene in high_impact AND DE data exists AND |log2FC| < 0.5
-        if in_variants && !de_all.is_empty() {
+        if in_variants && tested {
             if let Some(&lfc) = de_all.get(gene) {
                 if lfc.abs() < 0.5 {
-                    let qual_str = max_qual.map(|q| format!("{q:.0}")).unwrap_or_else(|| ">30".to_string());
                     let summary = format!(
-                        "{gene}: high-impact variant (QUAL={qual_str}) but no differential \
+                        "{gene}: high-impact variant{qual_note} but no differential \
                          expression (|log2FC|={lfc:.2}) — variant may be a passenger or \
                          functionally compensated",
                         lfc = lfc.abs(),
                     );
                     paradoxes.push(GeneParadox {
-                        gene: gene.clone(),
+                        gene: gene.to_string(),
                         kind: ParadoxKind::VariantWithoutExpression,
                         evidence: base_evidence.clone(),
                         summary,
@@ -272,14 +229,13 @@ pub fn detect_paradoxes(
         }
 
         // MultiHit: n_modalities >= 2
-        if n_modalities >= 2 && !multi_hit_genes.contains(gene) {
-            multi_hit_genes.insert(gene.clone());
+        if n_modalities >= 2 {
             let summary = format!(
                 "{gene}: abnormal in {n_modalities} modalities \
                  — high-priority multi-hit candidate",
             );
             paradoxes.push(GeneParadox {
-                gene: gene.clone(),
+                gene: gene.to_string(),
                 kind: ParadoxKind::MultiHit { n_modalities },
                 evidence: base_evidence,
                 summary,
@@ -287,31 +243,52 @@ pub fn detect_paradoxes(
         }
     }
 
-    // 8. Sort: MultiHit first (descending n_modalities), then others, then alphabetical
     paradoxes.sort_by(|a, b| {
-        let a_multi = matches!(a.kind, ParadoxKind::MultiHit { .. });
-        let b_multi = matches!(b.kind, ParadoxKind::MultiHit { .. });
-
-        match (a_multi, b_multi) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            (true, true) => {
-                // Both MultiHit — sort by descending n_modalities, then gene name
-                let a_n = if let ParadoxKind::MultiHit { n_modalities } = a.kind {
-                    n_modalities
-                } else {
-                    0
-                };
-                let b_n = if let ParadoxKind::MultiHit { n_modalities } = b.kind {
-                    n_modalities
-                } else {
-                    0
-                };
-                b_n.cmp(&a_n).then_with(|| a.gene.cmp(&b.gene))
-            }
-            (false, false) => a.gene.cmp(&b.gene),
-        }
+        let rank = |p: &GeneParadox| match p.kind {
+            ParadoxKind::MultiHit { n_modalities } => 1 + n_modalities,
+            _ => 0,
+        };
+        // Most evidence first, so that a cap drops the weakest single-modality hits.
+        rank(b)
+            .cmp(&rank(a))
+            .then_with(|| b.evidence.n_modalities_hit.cmp(&a.evidence.n_modalities_hit))
+            .then_with(|| a.gene.cmp(&b.gene))
     });
 
     paradoxes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    fn kinds(p: &[GeneParadox], gene: &str) -> Vec<ParadoxKind> {
+        p.iter().filter(|p| p.gene == gene).map(|p| p.kind.clone()).collect()
+    }
+
+    #[test]
+    fn an_expressed_gene_with_a_variant_is_not_a_multi_hit() {
+        let g = genomics(&["ACTB"]);
+        let t = transcriptomics((0..40).map(|i| (format!("G{i}"), 5.0)).chain([("ACTB".into(), 900.0)]));
+        let m = Modalities { genomics: Some(&g), transcriptomics: Some(&t), ..Default::default() };
+        let p = detect_paradoxes(&m, &DeThresholds::default());
+        assert_eq!(kinds(&p, "ACTB"), [ParadoxKind::VariantInActiveGene]);
+    }
+
+    #[test]
+    fn all_three_modalities_make_a_triple_hit() {
+        let g = genomics(&["X", "Y"]);
+        let mut t = transcriptomics([("X".into(), 20.0), ("Y".into(), 20.0), ("Z".into(), 20.0)]);
+        t.diff_expr = Some(vec![de("X", -3.0, 1e-6), de("Y", 0.1, 0.9), de("Z", 4.0, 1e-5)]);
+        let e = epigenomics([("X".into(), 85.0)]);
+        let m = Modalities { genomics: Some(&g), transcriptomics: Some(&t), epigenomics: Some(&e) };
+        let p = detect_paradoxes(&m, &DeThresholds::default());
+        assert_eq!((p[0].gene.as_str(), &p[0].kind), ("X", &ParadoxKind::MultiHit { n_modalities: 3 }));
+        assert_eq!(kinds(&p, "Y"), [ParadoxKind::VariantWithoutExpression]);
+        assert_eq!(kinds(&p, "Z"), [ParadoxKind::DifferentialWithoutVariant]);
+        // Without genomics "no variant" would be an empty claim.
+        let m = Modalities { genomics: None, ..m };
+        assert!(kinds(&detect_paradoxes(&m, &DeThresholds::default()), "Z").is_empty());
+    }
 }

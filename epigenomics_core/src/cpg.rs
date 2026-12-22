@@ -16,17 +16,18 @@ use crate::types::CpGIsland;
 /// - `chrom`         — chromosome name (copied into each output island)
 /// - `sites`         — sorted `(start, end, methylation_pct)` tuples
 /// - `min_length_bp` — minimum island length in base pairs (typically 200)
-/// - `_min_gc_pct`   — kept for API compatibility; threshold encoded in CpO/E
+/// - `min_cpoe`      — minimum observed/expected CpG ratio (typically 0.6)
+///
+/// GC content is not evaluated: a methylation file carries no sequence.
 pub fn detect_cpg_islands(
     chrom: &str,
     sites: &[(u64, u64, f64)],
     min_length_bp: u64,
-    _min_gc_pct: u64,
+    min_cpoe: f64,
 ) -> Vec<CpGIsland> {
     const WINDOW: u64 = 200;
     // Expected CpG dinucleotide rate at 50% GC: p(C)×p(G) = 0.25×0.25 = 0.0625
     const EXPECTED_CPG_RATE: f64 = 0.0625;
-    const CPOE_MIN: f64 = 0.6;
     const MIN_SITES: usize = 5;
 
     let n = sites.len();
@@ -52,7 +53,7 @@ pub fn detect_cpg_islands(
         }
 
         let cpoe = count as f64 / (WINDOW as f64 * EXPECTED_CPG_RATE);
-        if cpoe < CPOE_MIN {
+        if cpoe < min_cpoe {
             continue;
         }
 
@@ -88,8 +89,6 @@ pub fn detect_cpg_islands(
         }
 
         let cpoe = island_sites.len() as f64 / (length as f64 * EXPECTED_CPG_RATE);
-        // GC% approximation: each CpG = 2 GC bases; multiply by 3 for flanking GC context
-        let gc_pct = (island_sites.len() as f64 * 6.0 / length as f64 * 100.0).min(100.0);
         let mean_meth = island_sites.iter().map(|s| s.2).sum::<f64>() / island_sites.len() as f64;
 
         islands.push(CpGIsland {
@@ -97,7 +96,6 @@ pub fn detect_cpg_islands(
             start,
             end,
             length,
-            gc_percent: gc_pct,
             mean_methylation: mean_meth,
             cpoe,
         });
@@ -112,7 +110,7 @@ mod tests {
 
     #[test]
     fn test_detect_cpg_islands_empty() {
-        assert!(detect_cpg_islands("chr1", &[], 200, 50).is_empty());
+        assert!(detect_cpg_islands("chr1", &[], 200, 0.6).is_empty());
     }
 
     #[test]
@@ -120,7 +118,7 @@ mod tests {
         // 25 sites 10 bp apart; 200-bp window contains 20 sites
         // CpO/E = 20 / (200 × 0.0625) = 1.6 — well above threshold
         let sites: Vec<(u64, u64, f64)> = (0..25).map(|i| (i * 10, i * 10 + 2, 60.0)).collect();
-        let islands = detect_cpg_islands("chr1", &sites, 200, 50);
+        let islands = detect_cpg_islands("chr1", &sites, 200, 0.6);
         assert!(!islands.is_empty(), "Expected at least one CpG island");
         assert!(
             islands[0].cpoe >= 0.6,
@@ -132,6 +130,6 @@ mod tests {
     fn test_detect_cpg_islands_sparse() {
         // 5 sites 400 bp apart: CpO/E = 1/(200×0.0625) ≈ 0.08 → below threshold
         let sites: Vec<(u64, u64, f64)> = (0..5).map(|i| (i * 400, i * 400 + 2, 50.0)).collect();
-        assert!(detect_cpg_islands("chr1", &sites, 200, 50).is_empty());
+        assert!(detect_cpg_islands("chr1", &sites, 200, 0.6).is_empty());
     }
 }

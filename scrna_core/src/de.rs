@@ -14,7 +14,7 @@ pub struct ClusterMarker {
     pub gene_id: String,
     /// Cluster index.
     pub cluster: u32,
-    /// log2 fold-change (cluster mean / rest mean, pseudocount 1).
+    /// log2 fold change of the mean normalised counts, pseudocount 1.
     pub log2_fold_change: f64,
     /// Mean normalised expression in the cluster.
     pub mean_expr_cluster: f32,
@@ -81,7 +81,11 @@ pub fn find_cluster_markers(
 
                     let mean_cluster = group1.iter().sum::<f32>() / n1 as f32;
                     let mean_rest = group2.iter().sum::<f32>() / n2 as f32;
-                    let lfc = ((mean_cluster as f64 + 1.0) / (mean_rest as f64 + 1.0)).log2();
+                    // Fold changes belong on the count scale, not on the log scale.
+                    let counts = |g: &[f32]| {
+                        g.iter().map(|&v| (v as f64).exp_m1()).sum::<f64>() / g.len() as f64
+                    };
+                    let lfc = ((counts(&group1) + 1.0) / (counts(&group2) + 1.0)).log2();
 
                     let (u_stat, p_value) = wilcoxon_ranksum(&group1, &group2);
                     let auc = u_stat / (n1 as f64 * n2 as f64);
@@ -133,6 +137,7 @@ fn wilcoxon_ranksum(group1: &[f32], group2: &[f32]) -> (f64, f64) {
     // Average ranks for ties
     let n_total = n1 + n2;
     let mut ranks = vec![0.0f64; n_total];
+    let mut ties = 0.0f64;
     let mut i = 0;
     while i < n_total {
         let val = combined[i].0;
@@ -144,6 +149,7 @@ fn wilcoxon_ranksum(group1: &[f32], group2: &[f32]) -> (f64, f64) {
         for k in i..j {
             ranks[combined[k].1] = avg_rank;
         }
+        ties += ((j - i) as f64).powi(3) - (j - i) as f64;
         i = j;
     }
 
@@ -152,9 +158,14 @@ fn wilcoxon_ranksum(group1: &[f32], group2: &[f32]) -> (f64, f64) {
 
     let p = if n1 + n2 > 20 {
         let mean_u = n1 as f64 * n2 as f64 / 2.0;
-        let var_u = n1 as f64 * n2 as f64 * (n1 + n2 + 1) as f64 / 12.0;
-        let z = (u1 - mean_u) / var_u.sqrt();
-        2.0 * normal_sf(z.abs())
+        // Most counts are zero, so the tie correction matters.
+        let n = n_total as f64;
+        let var_u = n1 as f64 * n2 as f64 / 12.0 * (n + 1.0 - ties / (n * (n - 1.0)));
+        if var_u <= 0.0 {
+            1.0
+        } else {
+            2.0 * normal_sf(((u1 - mean_u) / var_u.sqrt()).abs())
+        }
     } else {
         // Small sample: approximate with p=1 (conservative)
         1.0

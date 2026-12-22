@@ -317,13 +317,13 @@
     }
 
     /* ── PRS table ───────────────────────────────────────────────────────────── */
-    .prs-table {
+    .data-table {
       width: 100%;
       border-collapse: collapse;
       font-size: 13px;
       margin-top: 8px;
     }
-    .prs-table th {
+    .data-table th {
       text-align: left;
       font-size: 11px;
       font-weight: 700;
@@ -333,13 +333,12 @@
       padding: 6px 10px;
       border-bottom: 1px solid var(--border);
     }
-    .prs-table td {
+    .data-table td {
       padding: 7px 10px;
       border-bottom: 1px solid rgba(48,54,61,.5);
       color: var(--text);
     }
-    .prs-table tr:last-child td { border-bottom: none; }
-    .prs-table td:nth-child(2) { font-family: var(--mono); color: var(--accent); }
+    .data-table tr:last-child td { border-bottom: none; }
 
     /* ── Immune score gauge ──────────────────────────────────────────────────── */
     .gauge-row {
@@ -416,6 +415,16 @@
     footer a { color: var(--muted); text-decoration: none; }
     footer a:hover { color: var(--accent); }
 
+    .territory { display: block; margin-bottom: 16px; color: var(--muted); font-size: 13px; }
+    .territory select {
+      margin-left: 8px; padding: 4px 8px; color: var(--text); background: var(--bg);
+      border: 1px solid var(--border); border-radius: 6px; font: inherit;
+    }
+    .finding { border-left: 4px solid var(--border); padding: 4px 12px; margin: 8px 0; }
+    .finding.Warning { border-color: var(--yellow); }
+    .finding.Critical { border-color: var(--red); }
+    .table-scroll { overflow-x: auto; }
+
     /* ── Hidden util ─────────────────────────────────────────────────────────── */
     [hidden] { display: none !important; }
 
@@ -448,27 +457,34 @@
     <div class="section-title">Input Files</div>
     <div class="inputs">
       <div class="file-field">
-        <span class="label-text">VCF <span class="req">required</span></span>
+        <span class="label-text">VCF <span class="opt">(optional)</span></span>
         <div class="file-input-wrapper" id="vcf-wrapper">
-          <input type="file" id="vcf" accept=".vcf,.vcf.gz" aria-label="VCF file">
+          <input type="file" id="vcf" accept=".vcf,.gz" aria-label="VCF file">
           <div class="file-name">Choose .vcf file…</div>
         </div>
       </div>
       <div class="file-field">
-        <span class="label-text">Expression TSV <span class="opt">(optional)</span></span>
+        <span class="label-text">Expression TSV, TPM <span class="opt">(optional)</span></span>
         <div class="file-input-wrapper" id="tsv-wrapper">
-          <input type="file" id="tsv" accept=".tsv,.txt" aria-label="Expression TSV file">
+          <input type="file" id="tsv" accept=".tsv,.txt,.gz" aria-label="Expression TSV file">
           <div class="file-name">Choose .tsv file…</div>
         </div>
       </div>
       <div class="file-field">
         <span class="label-text">Methylation BED <span class="opt">(optional)</span></span>
         <div class="file-input-wrapper" id="bed-wrapper">
-          <input type="file" id="bed" accept=".bed" aria-label="Methylation BED file">
+          <input type="file" id="bed" accept=".bed,.bedgraph,.cov,.gz" aria-label="Methylation BED file">
           <div class="file-name">Choose .bed file…</div>
         </div>
       </div>
     </div>
+    <label class="territory">Sequenced territory for the tumor mutational burden
+      <select id="territory">
+        <option value="">Detect from the VCF</option>
+        <option value="2800">Whole genome (2800 Mb)</option>
+        <option value="35">Exome (35 Mb)</option>
+      </select>
+    </label>
     <button class="analyze-btn" id="analyze-btn" disabled>
       <span class="icon">⚡</span> Analyze
     </button>
@@ -495,387 +511,184 @@
 </footer>
 
 <script type="module">
-// ── WASM bootstrap ──────────────────────────────────────────────────────────
-import init, {
-  analyze_genomics,
-  analyze_transcriptomics,
-  analyze_epigenomics,
-  analyze_all,
-  get_version,
-} from './multiomics_wasm.js';
+import init, { analyze_all, get_version } from './multiomics_wasm.js';
 
-// ── DOM refs ────────────────────────────────────────────────────────────────
-const vcfInput    = document.getElementById('vcf');
-const tsvInput    = document.getElementById('tsv');
-const bedInput    = document.getElementById('bed');
-const analyzeBtn  = document.getElementById('analyze-btn');
-const loadingEl   = document.getElementById('loading');
-const errorEl     = document.getElementById('error');
-const resultsEl   = document.getElementById('results');
-const verBadge    = document.getElementById('ver-badge');
+const $ = id => document.getElementById(id);
+const inputs = ['vcf', 'tsv', 'bed'].map($);
+const analyzeBtn = $('analyze-btn');
+const errorEl    = $('error');
+const resultsEl  = $('results');
+let ready = false;
 
-// ── File-input helpers ──────────────────────────────────────────────────────
-function wireFileInput(input, wrapperId) {
-  const wrapper  = document.getElementById(wrapperId);
-  const nameSpan = wrapper.querySelector('.file-name');
-  input.addEventListener('change', () => {
+// ── Files ────────────────────────────────────────────────────────────────────
+function syncInputs() {
+  for (const input of inputs) {
+    const wrapper = $(input.id + '-wrapper');
     const file = input.files[0];
-    if (file) {
-      nameSpan.textContent = file.name;
-      wrapper.classList.add('has-file');
-    } else {
-      nameSpan.textContent = 'Choose file…';
-      wrapper.classList.remove('has-file');
-    }
-    analyzeBtn.disabled = !vcfInput.files[0];
-  });
+    wrapper.querySelector('.file-name').textContent = file ? file.name : 'Choose file…';
+    wrapper.classList.toggle('has-file', Boolean(file));
+  }
+  analyzeBtn.disabled = !ready || !inputs.some(i => i.files[0]);
 }
-wireFileInput(vcfInput, 'vcf-wrapper');
-wireFileInput(tsvInput, 'tsv-wrapper');
-wireFileInput(bedInput, 'bed-wrapper');
+inputs.forEach(i => i.addEventListener('change', syncInputs));
 
-// ── Read file as Uint8Array ─────────────────────────────────────────────────
-function readFile(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload  = e => resolve(new Uint8Array(e.target.result));
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsArrayBuffer(file);
-  });
+const readFile = async file => file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
+
+function showError(message) {
+  errorEl.textContent = message;
+  errorEl.hidden = false;
 }
 
-// ── Run analysis ────────────────────────────────────────────────────────────
 analyzeBtn.addEventListener('click', async () => {
-  errorEl.hidden  = true;
+  errorEl.hidden = true;
   resultsEl.hidden = true;
-  resultsEl.innerHTML = '';
-  loadingEl.hidden = false;
+  $('loading').hidden = false;
   analyzeBtn.disabled = true;
-
   try {
-    const vcfBytes = await readFile(vcfInput.files[0]);
-    const tsvBytes = tsvInput.files[0] ? await readFile(tsvInput.files[0]) : new Uint8Array(0);
-    const bedBytes = bedInput.files[0] ? await readFile(bedInput.files[0]) : new Uint8Array(0);
-
-    // Yield to the event loop so the spinner actually renders
-    await new Promise(r => setTimeout(r, 0));
-
-    let result;
-    const hasTsv = tsvBytes.length > 0;
-    const hasBed = bedBytes.length > 0;
-
-    if (hasTsv || hasBed) {
-      result = JSON.parse(analyze_all(vcfBytes, tsvBytes, bedBytes));
-    } else {
-      const g = JSON.parse(analyze_genomics(vcfBytes));
-      result = { genomics: g };
-    }
-
+    const [vcf, tsv, bed] = await Promise.all(inputs.map(i => readFile(i.files[0])));
+    await new Promise(r => setTimeout(r, 30));  // let the spinner appear
+    const territory = $('territory').value;
+    const result = JSON.parse(analyze_all(vcf, tsv, bed, territory ? Number(territory) : undefined));
     if (result.error) throw new Error(result.error);
-
-    renderResults(result);
+    resultsEl.innerHTML = render(result);
     resultsEl.hidden = false;
   } catch (err) {
-    errorEl.textContent = String(err);
-    errorEl.hidden = false;
+    showError(err.message ?? String(err));
   } finally {
-    loadingEl.hidden = true;
-    analyzeBtn.disabled = false;
+    $('loading').hidden = true;
+    syncInputs();
   }
 });
 
-// ── Rendering helpers ────────────────────────────────────────────────────────
+// ── Building blocks; values are HTML, so text goes through esc() ─────────────
+const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const count = n => n.toLocaleString('en-US');
+const fixed = (n, d = 2) => n == null ? 'n/a' : n.toFixed(d);
+const percent = f => (f * 100).toFixed(1) + '%';
+const pValue = p => p == null ? 'n/a' : p < 0.001 ? p.toExponential(1) : p.toFixed(3);
+const badge = (text, color = 'blue') => `<span class="badge badge-${color}">${esc(text)}</span>`;
 
-function badge(text, level) {
-  // level: 'high' | 'moderate' | 'low' | 'blue' | 'purple'
-  const map = {
-    high:     'badge-red',
-    moderate: 'badge-yellow',
-    low:      'badge-green',
-    blue:     'badge-blue',
-    purple:   'badge-purple',
-  };
-  const cls = map[level] ?? 'badge-blue';
-  return `<span class="badge ${cls}">${text}</span>`;
-}
+const card = (title, value, sub = '') => `<div class="card">
+  <div class="card-title">${esc(title)}</div><div class="card-value">${value}</div>
+  ${sub ? `<div class="card-sub">${sub}</div>` : ''}</div>`;
 
-function badgeForTmb(tmb) {
-  if (tmb >= 10) return badge('TMB-High', 'high');
-  if (tmb >= 6)  return badge('TMB-Intermediate', 'yellow');
-  return badge('TMB-Low', 'low');
-}
+const section = (title, cards) =>
+  `<div class="section-title" style="margin-top:24px">${esc(title)}</div><div class="cards-grid">${cards.join('')}</div>`;
 
-function badgeForMsi(msi) {
-  if (!msi) return '';
-  const s = String(msi).toLowerCase();
-  if (s === 'msi-h' || s === 'high') return badge('MSI-H', 'high');
-  if (s === 'msi-l' || s === 'low')  return badge('MSI-L', 'low');
-  return badge(msi, 'blue');
-}
+const wide = (title, body) =>
+  `<div class="card-wide" style="margin-bottom:16px"><div class="card-title">${esc(title)}</div>${body}</div>`;
 
-function card(title, valueHtml, subHtml = '') {
-  return `<div class="card">
-    <div class="card-title">${title}</div>
-    <div class="card-value">${valueHtml}</div>
-    ${subHtml ? `<div class="card-sub">${subHtml}</div>` : ''}
-  </div>`;
-}
+const table = (headers, rows) => `<div class="table-scroll"><table class="data-table">
+  <thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+  <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 
-function fmt(n, decimals = 2) {
-  if (n == null || isNaN(n)) return '—';
-  return Number(n).toFixed(decimals);
-}
+const bars = (entries, label) => {
+  const max = Math.max(...entries.map(e => e[1]));
+  return `<div class="sig-list">${entries.map(([name, value]) => `<div class="sig-item">
+    <span class="sig-name">${esc(name)}</span>
+    <div class="sig-bar-bg"><div class="sig-bar" style="width:${max > 0 ? value / max * 100 : 0}%"></div></div>
+    <span class="sig-pct">${label(value)}</span></div>`).join('')}</div>`;
+};
 
-function renderResults(data) {
-  const g  = data.genomics        || null;
-  const t  = data.transcriptomics || null;
-  const e  = data.epigenomics     || null;
-  const i  = data.integration     || null;
-
+// ── Report ───────────────────────────────────────────────────────────────────
+function render({ genomics: g, transcriptomics: t, epigenomics: e, integration: i, sample_context: ctx }) {
   let html = '';
-
-  // ── Genomics cards ────────────────────────────────────────────────────────
-  if (g) {
-    html += `<div class="section-title">Genomics</div><div class="cards-grid">`;
-
-    // TMB
-    const tmb     = g.tmb ?? g.tumor_mutational_burden ?? null;
-    const tmbDisp = tmb != null ? fmt(tmb, 1) : '—';
-    html += card('Tumor Mutational Burden',
-      `${tmbDisp} <span style="font-size:14px;color:var(--muted)">mut/Mb</span>`,
-      tmb != null ? badgeForTmb(tmb) : '');
-
-    // MSI
-    const msi = g.msi_status ?? g.msi ?? null;
-    html += card('MSI Status',
-      msi ? String(msi).toUpperCase() : '—',
-      msi ? badgeForMsi(msi) : '');
-
-    // Ti/Tv
-    const titv     = g.ti_tv_ratio ?? g.titv_ratio ?? null;
-    const ti_count = g.transition_count ?? g.ti ?? null;
-    const tv_count = g.transversion_count ?? g.tv ?? null;
-    const tiSub    = (ti_count != null && tv_count != null)
-                   ? `Ti ${ti_count} · Tv ${tv_count}` : '';
-    html += card('Ti / Tv Ratio', titv != null ? fmt(titv) : '—', tiSub);
-
-    // Total variants
-    const total = g.total_variants ?? g.variant_count ?? null;
-    html += card('Total Variants', total != null ? total.toLocaleString() : '—', '');
-
-    // SNVs / Indels
-    const snvs   = g.snv_count   ?? g.snvs   ?? null;
-    const indels = g.indel_count ?? g.indels ?? null;
-    if (snvs != null || indels != null) {
-      html += card('SNVs / Indels',
-        `${snvs ?? '—'} <span style="font-size:14px;color:var(--muted)">/ ${indels ?? '—'}</span>`, '');
-    }
-
-    html += `</div>`;
-
-    // COSMIC signatures
-    const sigs = g.cosmic_signatures ?? g.signatures ?? null;
-    if (sigs && (Array.isArray(sigs) ? sigs.length : Object.keys(sigs).length)) {
-      html += renderSignatures(sigs);
-    }
+  if (i.insights.length) {
+    html += wide('Findings', i.insights.map(f =>
+      `<div class="finding ${esc(f.level)}"><b>${esc(f.level)}</b> ${esc(f.message)}</div>`).join(''));
   }
-
-  // ── Transcriptomics cards ─────────────────────────────────────────────────
-  if (t) {
-    html += `<div class="section-title" style="margin-top:24px">Transcriptomics</div><div class="cards-grid">`;
-
-    const expressed = t.expressed_gene_count ?? t.expressed_genes ?? null;
-    html += card('Expressed Genes', expressed != null ? expressed.toLocaleString() : '—', '');
-
-    const total_genes = t.total_gene_count ?? t.total_genes ?? null;
-    if (total_genes != null) {
-      html += card('Total Genes Detected', total_genes.toLocaleString(), '');
-    }
-
-    const samples = t.sample_count ?? null;
-    if (samples != null) {
-      const names = t.sample_names ?? [];
-      html += card('Samples', samples, names.slice(0, 4).join(', ') + (names.length > 4 ? '…' : ''));
-    }
-
-    const de = t.diff_expr ?? null;
-    if (de) {
-      const up   = de.up_regulated   ?? de.upregulated   ?? null;
-      const down = de.down_regulated ?? de.downregulated ?? null;
-      if (up != null || down != null) {
-        html += card('Differentially Expressed',
-          `<span style="color:var(--red)">↑${up??0}</span> <span style="color:var(--green)">↓${down??0}</span>`,
-          'genes vs first sample');
-      }
-    }
-
-    html += `</div>`;
-  }
-
-  // ── Epigenomics cards ─────────────────────────────────────────────────────
-  if (e) {
-    html += `<div class="section-title" style="margin-top:24px">Epigenomics</div><div class="cards-grid">`;
-
-    const global_meth = e.global_methylation ?? e.mean_methylation ?? null;
-    html += card('Global Methylation',
-      global_meth != null ? `${fmt(global_meth, 1)}%` : '—',
-      '');
-
-    const hyper = e.hypermethylated ?? e.hyper_count ?? null;
-    const hypo  = e.hypomethylated  ?? e.hypo_count  ?? null;
-    if (hyper != null || hypo != null) {
-      html += card('Hyper / Hypo Methylated',
-        `<span style="color:var(--red)">${hyper??'—'}</span> <span style="color:var(--accent)">/ ${hypo??'—'}</span>`,
-        'regions');
-    }
-
-    const cpgs = e.cpg_count ?? e.total_sites ?? null;
-    if (cpgs != null) {
-      html += card('CpG Sites', cpgs.toLocaleString(), '');
-    }
-
-    html += `</div>`;
-  }
-
-  // ── Integration ───────────────────────────────────────────────────────────
-  if (i) {
-    html += `<div class="section-title" style="margin-top:24px">Integration</div>`;
-
-    // Immune evasion score
-    const ies = i.immune_evasion_score ?? i.immune_score ?? null;
-    if (ies != null) {
-      html += renderImmuneScore(ies);
-    }
-
-    // PRS table
-    const prs = i.polygenic_risk_scores ?? i.prs ?? null;
-    if (prs && (Array.isArray(prs) ? prs.length : Object.keys(prs).length)) {
-      html += renderPrsTable(prs);
-    }
-  }
-
-  // ── Raw JSON toggle ───────────────────────────────────────────────────────
-  html += `
-    <details class="raw-json">
-      <summary>Raw JSON output</summary>
-      <pre>${escHtml(JSON.stringify(data, null, 2))}</pre>
-    </details>`;
-
-  resultsEl.innerHTML = html;
+  if (ctx.warnings.length) html += wide('Input', ctx.warnings.map(w => `<div class="finding Warning">${esc(w)}</div>`).join(''));
+  if (g) html += renderGenomics(g);
+  if (t) html += renderTranscriptomics(t);
+  if (e) html += renderEpigenomics(e);
+  html += renderIntegration(i);
+  return html + `<p class="card-sub">For research use only; not a diagnostic device.</p>
+    <details class="raw-json"><summary>Raw JSON output</summary>
+    <pre>${esc(JSON.stringify({ genomics: g, transcriptomics: t, epigenomics: e, integration: i, sample_context: ctx }, null, 2).slice(0, 200000))}</pre></details>`;
 }
 
-// ── COSMIC signatures renderer ───────────────────────────────────────────────
-function renderSignatures(sigs) {
-  let entries;
-  if (Array.isArray(sigs)) {
-    entries = sigs.map(s => ({
-      name: s.name ?? s.signature ?? s.id ?? '?',
-      pct:  s.contribution ?? s.weight ?? s.pct ?? 0,
-    }));
-  } else {
-    entries = Object.entries(sigs).map(([k, v]) => ({ name: k, pct: Number(v) }));
+function renderGenomics(g) {
+  const cards = [
+    card('Variants', count(g.total_variants), `${count(g.snp_count)} SNVs · ${count(g.indel_count)} indels`),
+    card('Ti / Tv ratio', g.titv_ratio ? fixed(g.titv_ratio) : 'n/a'),
+  ];
+  if (g.n_filtered) cards.push(card('Failed FILTER', count(g.n_filtered), 'left out'));
+  if (g.tmb) {
+    cards.push(card('Tumor mutational burden', `${fixed(g.tmb.tmb, 1)} <small>per Mb</small>`,
+      `${badge(g.tmb.tmb_class, g.tmb.tmb_class === 'TMB-H' ? 'yellow' : 'blue')} ${esc(g.tmb.genome_mb_source)}`));
   }
-  entries.sort((a, b) => b.pct - a.pct);
-  const top = entries.slice(0, 8);
-  const maxPct = Math.max(...top.map(s => s.pct), 1);
-
-  let html = `<div class="card-wide">
-    <div class="card-title">COSMIC Mutational Signatures</div>
-    <div style="font-size:12px;color:var(--muted);margin:-4px 0 10px">6-channel SBS heuristic (browser). The CLI performs full 96-channel NNLS deconvolution against the COSMIC v3.3 catalogue with a reference genome.</div>
-    <div class="sig-list">`;
-  for (const s of top) {
-    const w = Math.round((s.pct / maxPct) * 100);
-    const pctDisp = s.pct < 1 ? fmt(s.pct * 100, 1) + '%' : fmt(s.pct, 1) + '%';
-    html += `<div class="sig-item">
-      <span class="sig-name">${escHtml(String(s.name))}</span>
-      <div class="sig-bar-bg"><div class="sig-bar" style="width:${w}%"></div></div>
-      <span class="sig-pct">${pctDisp}</span>
-    </div>`;
+  if (g.msi) cards.push(card('Microsatellites', badge(g.msi.msi_class, g.msi.msi_class === 'MSI-H' ? 'yellow' : 'blue'), esc(g.msi.method)));
+  if (g.hrd) cards.push(card('Homologous recombination', badge(g.hrd.hrd_class, g.hrd.hrd_class === 'HRD-HIGH' ? 'red' : 'blue')));
+  let html = section('Genomics', cards);
+  const sig = g.cosmic_signatures;
+  if (sig && sig.spectrum_6ch.total_snvs) {
+    const names = ['C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G'];
+    html += wide('Substitution types', bars(names.map((n, k) => [n, sig.spectrum_6ch.fractions[k]]), percent) +
+      '<p class="card-sub">Mutational signatures need the sequence around each variant: run the command-line tool with --reference.</p>');
   }
-  html += `</div></div>`;
   return html;
 }
 
-// ── Immune evasion score renderer ────────────────────────────────────────────
-function renderImmuneScore(score) {
-  const pct = Math.min(100, Math.max(0, Math.round(score * 100)));
-  let color;
-  if (pct >= 70)      color = 'var(--red)';
-  else if (pct >= 40) color = 'var(--yellow)';
-  else                color = 'var(--green)';
-
-  const level = pct >= 70 ? badge('High', 'high') : pct >= 40 ? badge('Moderate', 'moderate') : badge('Low', 'low');
-
-  return `<div class="card-wide" style="margin-bottom:16px">
-    <div class="card-title">Immune Evasion Score</div>
-    <div class="gauge-row">
-      <div class="gauge-track">
-        <div class="gauge-fill" style="width:${pct}%;background:${color}"></div>
-      </div>
-      <div class="gauge-val">${fmt(score, 3)}</div>
-    </div>
-    <div style="margin-top:8px">${level}</div>
-  </div>`;
-}
-
-// ── PRS table renderer ───────────────────────────────────────────────────────
-function renderPrsTable(prs) {
-  let rows;
-  if (Array.isArray(prs)) {
-    rows = prs;
-  } else {
-    rows = Object.entries(prs).map(([trait, score]) => ({ trait, score }));
+function renderTranscriptomics(t) {
+  let html = section('Transcriptomics', [
+    card('Expressed genes', count(t.expressed_genes), `of ${count(t.total_genes)}`),
+    card('Samples', count(t.sample_count), esc(t.sample_names.slice(0, 6).join(', '))),
+  ]);
+  if (t.diff_expr && t.de_groups) {
+    const top = t.diff_expr.filter(d => d.padj != null && d.padj < 0.05 && Math.abs(d.log2_fold_change) >= 1)
+      .sort((a, b) => a.padj - b.padj);
+    const [control, group] = t.de_groups.map(s => esc(s.join(', ')));
+    html += wide('Differential expression', `<p class="card-sub">${group} against ${control}. ${esc(t.de_method)}. ` +
+      `${count(top.length)} genes with padj &lt; 0.05 and a change of at least two-fold.</p>` +
+      (top.length ? table(['Gene', 'log2FC', 'padj'],
+        top.slice(0, 15).map(d => [esc(d.gene_id), fixed(d.log2_fold_change), pValue(d.padj)])) : ''));
   }
-
-  let html = `<div class="card-wide">
-    <div class="card-title">Polygenic Risk Scores</div>
-    <table class="prs-table">
-      <thead><tr><th>Trait / Condition</th><th>Score</th><th>Risk</th></tr></thead>
-      <tbody>`;
-
-  for (const row of rows) {
-    const trait = row.trait ?? row.name ?? row.disease ?? '—';
-    const score = row.score ?? row.prs ?? row.value ?? null;
-    const scoreFmt = score != null ? fmt(Number(score), 4) : '—';
-    const s = Number(score);
-    let riskBadge = '';
-    if (!isNaN(s)) {
-      if      (s >= 2)   riskBadge = badge('HIGH', 'high');
-      else if (s >= 1.5) riskBadge = badge('ELEVATED', 'yellow');
-      else               riskBadge = badge('NORMAL', 'low');
-    }
-    html += `<tr>
-      <td>${escHtml(String(trait))}</td>
-      <td>${scoreFmt}</td>
-      <td>${riskBadge}</td>
-    </tr>`;
-  }
-  html += `</tbody></table></div>`;
   return html;
 }
 
-// ── Utility ──────────────────────────────────────────────────────────────────
-function escHtml(str) {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function renderEpigenomics(e) {
+  const cards = [
+    card('Global methylation', fixed(e.global_methylation_pct, 1) + '%', `${count(e.total_sites)} CpG sites`),
+    card('Hypermethylated regions', count(e.hypermethylated.length)),
+    card('Hypomethylated regions', count(e.hypomethylated.length)),
+  ];
+  const age = e.methylation_age;
+  if (age) {
+    cards.push(card('Methylation age', `${fixed(age.biological_age, 1)} <small>years</small>`,
+      `${age.cpgs_found} of ${age.cpgs_total} clock CpGs · ${esc(age.confidence)} confidence`));
+  }
+  return section('Epigenomics', cards);
 }
 
-// ── Init WASM ────────────────────────────────────────────────────────────────
-async function main() {
-  try {
-    await init();
-    verBadge.textContent = 'v' + get_version();
-    analyzeBtn.disabled = !vcfInput.files[0];
-    vcfInput.dispatchEvent(new Event('change'));  // sync initial state
-  } catch (err) {
-    errorEl.textContent = 'Failed to load WASM module: ' + err;
-    errorEl.hidden = false;
+function renderIntegration(i) {
+  let html = '';
+  if (i.immune_evasion) {
+    const s = i.immune_evasion;
+    const color = { HIGH: 'red', MODERATE: 'yellow' }[s.evasion_class] ?? 'green';
+    html += wide('Immune evasion', `<div class="gauge-row"><div class="gauge-track">
+      <div class="gauge-fill" style="width:${s.immune_evasion_score * 100}%;background:var(--${color})"></div></div>
+      <div class="gauge-val">${fixed(s.immune_evasion_score)}</div></div>${badge(s.evasion_class, color)}`);
   }
+  if (i.correlations.length) {
+    html += wide('Correlation between modalities', table(['Pair', 'Measured across genes', 'Spearman ρ', 'p', 'Genes'],
+      i.correlations.map(c => [`${esc(c.modality_a)} × ${esc(c.modality_b)}`, esc(c.measure), fixed(c.rho, 3), pValue(c.p_value), count(c.n_genes)])));
+  }
+  const pathways = i.top_pathways.filter(p => p.padj < 0.05).slice(0, 10);
+  if (pathways.length) {
+    html += wide('Enriched pathways', table(['Pathway', 'Overlap', 'padj'],
+      pathways.map(p => [esc(p.pathway_name), `${p.overlap} of ${p.pathway_size}`, pValue(p.padj)])));
+  }
+  return html && `<div class="section-title" style="margin-top:24px">Integration</div>${html}`;
 }
-main();
+
+try {
+  await init();
+  $('ver-badge').textContent = 'v' + get_version();
+  ready = true;
+  syncInputs();
+} catch (err) {
+  showError('Failed to load the WebAssembly module: ' + err);
+}
 </script>
 </body>
 </html>

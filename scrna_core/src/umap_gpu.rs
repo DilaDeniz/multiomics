@@ -202,6 +202,7 @@ async fn gpu_knn_exact(
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         })
         .await
         .map_err(|_| anyhow::anyhow!("no wgpu adapter found"))?;
@@ -211,9 +212,9 @@ async fn gpu_knn_exact(
         .await?;
 
     log::info!(
-        "GPU: {} ({})",
+        "GPU: {} ({:?})",
         adapter.get_info().name,
-        format!("{:?}", adapter.get_info().backend)
+        adapter.get_info().backend
     );
 
     // ── Buffers ───────────────────────────────────────────────────────────────
@@ -303,7 +304,7 @@ async fn gpu_knn_exact(
 
     // ── Dispatch (one thread per cell) ────────────────────────────────────────
 
-    let wg_count = ((n_cells as u32) + 255) / 256;
+    let wg_count = (n_cells as u32).div_ceil(256);
     let mut encoder =
         device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     {
@@ -329,8 +330,8 @@ async fn gpu_knn_exact(
     rx_i.recv()??;
     rx_d.recv()??;
 
-    let indices: Vec<u32> = bytemuck::cast_slice(&idx_slice.get_mapped_range()).to_vec();
-    let dists: Vec<f32> = bytemuck::cast_slice(&dist_slice.get_mapped_range()).to_vec();
+    let indices: Vec<u32> = bytemuck::cast_slice(&idx_slice.get_mapped_range()?).to_vec();
+    let dists: Vec<f32> = bytemuck::cast_slice(&dist_slice.get_mapped_range()?).to_vec();
     idx_rb.unmap();
     dist_rb.unmap();
 

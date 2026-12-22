@@ -1,393 +1,387 @@
-//! Tumor-vs-normal / treatment-vs-control multi-omics comparison.
+//! Tumor-vs-normal / treatment-vs-control comparison.
 //!
-//! Runs the full pipeline on both the case and control inputs, then computes
-//! per-modality differential statistics:
-//!
-//! - **Genomics**: variant burden ratio, unique/shared variant sets, Ti/Tv
-//!   difference, per-chromosome density delta.
-//! - **Transcriptomics**: log₂FC between case and control global expression
-//!   profiles; DE genes detected across groups.
-//! - **Epigenomics**: per-chromosome Δmethylation; hypermethylation / hypo-
-//!   methylation events unique to case.
-//! - **ATAC-seq**: differential peak density per chromosome (optional).
+//! Each control file is analysed with the settings of its case file and
+//! compared modality by modality; any subset of modalities may be given.
+
+use std::collections::HashSet;
 
 use anyhow::Result;
-use crossbeam_channel::unbounded;
 use serde::{Deserialize, Serialize};
 
+use biomics_core::normalize_chrom;
 use epigenomics_core::EpigenomicsSummary;
 use genomics_core::GenomicsSummary;
 use transcriptomics_core::TranscriptomicsSummary;
 
 use crate::args::Cli;
-use crate::config::BioomicsConfig;
+use crate::config::{CompareConfig, Config};
+use crate::results::Results;
+use crate::runner;
 
-/// Per-chromosome variant density delta (case − control).
+/// Genes listed per direction; the counts cover all of them.
+const MAX_LISTED_GENES: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChromVariantDelta {
     pub chrom: String,
     pub case_total: u64,
     pub control_total: u64,
-    /// (case − control) / max(control, 1)
-    pub fold_enrichment: f64,
 }
 
-/// Differential methylation at chromosome resolution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenomicsComparison {
+    pub case_total_variants: u64,
+    pub control_total_variants: u64,
+    /// case / control; absent when the control has no variants.
+    pub variant_burden_ratio: Option<f64>,
+    pub case_titv: f64,
+    pub control_titv: f64,
+    /// Alleles found in both files.
+    pub shared_variants: u64,
+    pub case_only_variants: u64,
+    pub control_only_variants: u64,
+    /// Genes with a high-confidence variant that the control lacks.
+    pub case_only_genes: Vec<String>,
+    pub per_chrom: Vec<ChromVariantDelta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptomicsComparison {
+    pub case_expressed_genes: u64,
+    pub control_expressed_genes: u64,
+    pub shared_expressed_genes: u64,
+    pub n_gained: u64,
+    pub n_lost: u64,
+    /// Expressed in the case but not in the control, strongest first.
+    pub gained_genes: Vec<String>,
+    /// Expressed in the control but not in the case, strongest first.
+    pub lost_genes: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChromMethDelta {
     pub chrom: String,
     pub case_mean: f64,
     pub control_mean: f64,
-    /// Absolute difference: case − control (positive = hypermethylated in case).
+    /// case − control
     pub delta: f64,
 }
 
-/// Top-line genomics comparison.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GenomicsComparison {
-    pub case_total_variants: u64,
-    pub control_total_variants: u64,
-    /// case / control (normalized by genome coverage).
-    pub variant_burden_ratio: f64,
-    pub case_titv: f64,
-    pub control_titv: f64,
-    pub case_unique_positions: u64,
-    pub control_unique_positions: u64,
-    pub per_chrom: Vec<ChromVariantDelta>,
-}
-
-/// Top-line transcriptomics comparison.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TranscriptomicsComparison {
-    pub case_expressed_genes: u64,
-    pub control_expressed_genes: u64,
-    pub case_total_genes: u64,
-    /// Genes expressed in case but silent (TPM < threshold) in control.
-    pub gained_genes: Vec<String>,
-    /// Genes silent in case but expressed in control.
-    pub lost_genes: Vec<String>,
-    /// Genes in both top-100 expressed lists (shared high-expressors).
-    pub shared_top_expressed: Vec<String>,
-}
-
-/// Top-line epigenomics comparison.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpigenomicsComparison {
     pub case_global_meth: f64,
     pub control_global_meth: f64,
-    /// case − control global methylation.
+    /// case − control, in percentage points.
     pub delta_global_meth: f64,
     pub case_cpg_islands: usize,
     pub control_cpg_islands: usize,
+    /// Chromosomes present in both files, largest difference first.
     pub per_chrom: Vec<ChromMethDelta>,
-    /// Chromosomes with |Δmeth| > threshold (from config).
     pub differentially_methylated_chroms: Vec<String>,
 }
 
-/// Combined comparison summary across all modalities.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AtacComparison {
+    pub case_peaks: u64,
+    pub control_peaks: u64,
+    pub case_open_bp: u64,
+    pub control_open_bp: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ComparisonSummary {
     pub case_label: String,
     pub control_label: String,
-    pub genomics: GenomicsComparison,
-    pub transcriptomics: TranscriptomicsComparison,
-    pub epigenomics: EpigenomicsComparison,
-    /// Plain-English comparison insights.
+    pub genomics: Option<GenomicsComparison>,
+    pub transcriptomics: Option<TranscriptomicsComparison>,
+    pub epigenomics: Option<EpigenomicsComparison>,
+    pub atac: Option<AtacComparison>,
+    /// Plain-English findings.
     pub insights: Vec<String>,
 }
 
-/// Run the comparison pipeline: analyse control inputs, then diff against case.
-pub fn run_comparison(
-    cli: &Cli,
-    cfg: &BioomicsConfig,
-    case_g: &GenomicsSummary,
-    case_t: &TranscriptomicsSummary,
-    case_e: &EpigenomicsSummary,
-) -> Result<ComparisonSummary> {
-    let ctrl_g_path = cli.compare_genomics.as_ref().unwrap();
-    let ctrl_t_path = cli.compare_transcriptomics.as_ref().unwrap();
-    let ctrl_e_path = cli.compare_epigenomics.as_ref().unwrap();
-
-    log::info!(
-        "Comparison mode: analysing control inputs '{}', '{}', '{}'",
-        ctrl_g_path.display(),
-        ctrl_t_path.display(),
-        ctrl_e_path.display()
-    );
-
-    let (gtx, _grx) = unbounded();
-    let (ttx, _trx) = unbounded();
-    let (etx, _erx) = unbounded();
-
-    let (ctrl_g, ctrl_t, ctrl_e) = {
-        let (gr, tr, er) = std::thread::scope(|s| {
-            let gh = s.spawn(|| genomics_core::analyze_vcf(ctrl_g_path, Some(&gtx)));
-            let th = s.spawn(|| transcriptomics_core::analyze_tsv(ctrl_t_path, Some(&ttx)));
-            let eh = s.spawn(|| epigenomics_core::analyze_bed(ctrl_e_path, Some(&etx)));
-            (gh.join(), th.join(), eh.join())
-        });
-        let g = gr.map_err(|e| anyhow::anyhow!("Control genomics panicked: {:?}", e))??;
-        let t = tr.map_err(|e| anyhow::anyhow!("Control transcriptomics panicked: {:?}", e))??;
-        let e = er.map_err(|e| anyhow::anyhow!("Control epigenomics panicked: {:?}", e))??;
-        (g, t, e)
-    };
-
-    let genomics = diff_genomics(case_g, &ctrl_g);
-    let transcriptomics = diff_transcriptomics(case_t, &ctrl_t);
-    let epigenomics = diff_epigenomics(case_e, &ctrl_e, cfg.compare.delta_meth_threshold);
-    let insights = derive_comparison_insights(&genomics, &transcriptomics, &epigenomics, cfg);
-
-    Ok(ComparisonSummary {
+/// Analyse the control files and compare them with the finished case analyses.
+///
+/// `case.genomics` must still hold its full variant list.
+pub fn run_comparison(cli: &Cli, cfg: &Config, case: &Results) -> Result<ComparisonSummary> {
+    let mut out = ComparisonSummary {
         case_label: cfg.compare.case_label.clone(),
         control_label: cfg.compare.control_label.clone(),
-        genomics,
-        transcriptomics,
-        epigenomics,
-        insights,
-    })
+        ..Default::default()
+    };
+    if let (Some(case), Some(path)) = (&case.genomics, &cli.compare_genomics) {
+        let mut opts = runner::genomics_options(cli, cfg);
+        opts.vcf.sample = None; // names a column of the case file
+        out.genomics = Some(diff_genomics(case, &genomics_core::analyze_vcf_with(path, &opts, None)?));
+    }
+    if let (Some(case), Some(path)) = (&case.transcriptomics, &cli.compare_transcriptomics) {
+        let mut opts = runner::transcriptomics_options(cli, cfg);
+        opts.groups = None;
+        let control = transcriptomics_core::analyze_tsv_with(path, &opts, None)?;
+        out.transcriptomics = Some(diff_transcriptomics(case, &control, opts.expressed_tpm));
+    }
+    if let (Some(case), Some(path)) = (&case.epigenomics, &cli.compare_epigenomics) {
+        let opts = runner::epigenomics_options(cli, cfg);
+        let control = epigenomics_core::analyze_bed_with(path, &opts, None)?;
+        out.epigenomics = Some(diff_epigenomics(case, &control, cfg.compare.delta_meth_threshold));
+    }
+    #[cfg(feature = "atac")]
+    if let (Some(case), Some(path)) = (&case.atac, &cli.compare_atac) {
+        let control = atacseq_core::analyze_narrowpeak_with(path, &runner::atac_options(cfg), None)?;
+        out.atac = Some(AtacComparison {
+            case_peaks: case.total_peaks,
+            control_peaks: control.total_peaks,
+            case_open_bp: case.total_open_chromatin_bp,
+            control_open_bp: control.total_open_chromatin_bp,
+        });
+    }
+    out.insights = derive_insights(&out, &cfg.compare);
+    Ok(out)
 }
 
-fn diff_genomics(case: &GenomicsSummary, ctrl: &GenomicsSummary) -> GenomicsComparison {
-    let burden_ratio = if ctrl.total_variants > 0 {
-        case.total_variants as f64 / ctrl.total_variants as f64
-    } else {
-        f64::INFINITY
-    };
+fn diff_genomics(case: &GenomicsSummary, control: &GenomicsSummary) -> GenomicsComparison {
+    fn alleles(g: &GenomicsSummary) -> HashSet<(&str, u64, &str, &str)> {
+        g.all_variants
+            .iter()
+            .map(|v| (normalize_chrom(&v.chrom), v.pos, v.ref_allele.as_str(), v.alt_allele.as_str()))
+            .collect()
+    }
+    let (a, b) = (alleles(case), alleles(control));
+    let shared = a.intersection(&b).count() as u64;
 
+    let mut case_only_genes: Vec<String> = case
+        .high_impact
+        .iter()
+        .filter(|v| {
+            let key = (normalize_chrom(&v.chrom), v.pos, v.ref_allele.as_str(), v.alt_allele.as_str());
+            !b.contains(&key)
+        })
+        .filter_map(|v| v.gene.clone())
+        .collect();
+    case_only_genes.sort_unstable();
+    case_only_genes.dedup();
+    case_only_genes.truncate(MAX_LISTED_GENES);
+
+    let control_total = |chrom: &str| {
+        let same = |k: &&String| normalize_chrom(k) == normalize_chrom(chrom);
+        control.per_chrom.keys().find(same).map_or(0, |k| control.per_chrom[k].total)
+    };
     let mut per_chrom: Vec<ChromVariantDelta> = case
         .per_chrom
         .iter()
-        .map(|(chrom, cd)| {
-            let ctrl_total = ctrl
-                .per_chrom
-                .get(chrom.as_str())
-                .map(|c| c.total)
-                .unwrap_or(0);
-            let fold = (cd.total as f64 - ctrl_total as f64) / (ctrl_total.max(1) as f64);
-            ChromVariantDelta {
-                chrom: chrom.clone(),
-                case_total: cd.total,
-                control_total: ctrl_total,
-                fold_enrichment: fold,
-            }
+        .map(|(chrom, d)| ChromVariantDelta {
+            chrom: chrom.clone(),
+            case_total: d.total,
+            control_total: control_total(chrom),
         })
         .collect();
-    per_chrom.sort_unstable_by(|a, b| {
-        b.fold_enrichment
-            .abs()
-            .partial_cmp(&a.fold_enrichment.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
+    let known: HashSet<&str> = case.per_chrom.keys().map(|c| normalize_chrom(c)).collect();
+    per_chrom.extend(control.per_chrom.iter().filter(|(c, _)| !known.contains(normalize_chrom(c))).map(
+        |(chrom, d)| ChromVariantDelta { chrom: chrom.clone(), case_total: 0, control_total: d.total },
+    ));
+    per_chrom.sort_by(|x, y| {
+        let delta = |d: &ChromVariantDelta| d.case_total.abs_diff(d.control_total);
+        delta(y).cmp(&delta(x)).then_with(|| x.chrom.cmp(&y.chrom))
     });
 
     GenomicsComparison {
         case_total_variants: case.total_variants,
-        control_total_variants: ctrl.total_variants,
-        variant_burden_ratio: burden_ratio,
+        control_total_variants: control.total_variants,
+        variant_burden_ratio: (control.total_variants > 0)
+            .then(|| case.total_variants as f64 / control.total_variants as f64),
         case_titv: case.titv_ratio,
-        control_titv: ctrl.titv_ratio,
-        case_unique_positions: case.unique_positions,
-        control_unique_positions: ctrl.unique_positions,
+        control_titv: control.titv_ratio,
+        shared_variants: shared,
+        case_only_variants: a.len() as u64 - shared,
+        control_only_variants: b.len() as u64 - shared,
+        case_only_genes,
         per_chrom,
     }
 }
 
 fn diff_transcriptomics(
     case: &TranscriptomicsSummary,
-    ctrl: &TranscriptomicsSummary,
+    control: &TranscriptomicsSummary,
+    expressed: f64,
 ) -> TranscriptomicsComparison {
-    let case_expressed: ahash::AHashSet<String> = case
-        .top_100_expressed
-        .iter()
-        .map(|(g, _)| g.clone())
-        .collect();
-    let ctrl_expressed: ahash::AHashSet<String> = ctrl
-        .top_100_expressed
-        .iter()
-        .map(|(g, _)| g.clone())
-        .collect();
-
-    let gained: Vec<String> = case_expressed
-        .difference(&ctrl_expressed)
-        .cloned()
-        .collect();
-    let lost: Vec<String> = ctrl_expressed
-        .difference(&case_expressed)
-        .cloned()
-        .collect();
-    let shared: Vec<String> = case_expressed
-        .intersection(&ctrl_expressed)
-        .cloned()
-        .collect();
-
+    // A gene missing from the other matrix was not measured, which is not the
+    // same as not being expressed.
+    let only = |x: &TranscriptomicsSummary, y: &TranscriptomicsSummary| {
+        let mut genes: Vec<(&String, f64)> = x
+            .gene_stats
+            .iter()
+            .filter(|(g, s)| s.mean >= expressed && y.gene_stats.get(*g).is_some_and(|o| o.mean < expressed))
+            .map(|(g, s)| (g, s.mean))
+            .collect();
+        genes.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+        let n = genes.len() as u64;
+        (n, genes.into_iter().take(MAX_LISTED_GENES).map(|(g, _)| g.clone()).collect())
+    };
+    let (n_gained, gained_genes) = only(case, control);
+    let (n_lost, lost_genes) = only(control, case);
+    let shared = case.gene_stats.iter().filter(|(g, s)| {
+        s.mean >= expressed && control.gene_stats.get(*g).is_some_and(|o| o.mean >= expressed)
+    });
     TranscriptomicsComparison {
         case_expressed_genes: case.expressed_genes,
-        control_expressed_genes: ctrl.expressed_genes,
-        case_total_genes: case.total_genes,
-        gained_genes: gained,
-        lost_genes: lost,
-        shared_top_expressed: shared,
+        control_expressed_genes: control.expressed_genes,
+        shared_expressed_genes: shared.count() as u64,
+        n_gained,
+        n_lost,
+        gained_genes,
+        lost_genes,
     }
 }
 
 fn diff_epigenomics(
     case: &EpigenomicsSummary,
-    ctrl: &EpigenomicsSummary,
-    delta_threshold: f64,
+    control: &EpigenomicsSummary,
+    threshold: f64,
 ) -> EpigenomicsComparison {
-    let delta_global = case.global_methylation_pct - ctrl.global_methylation_pct;
-
     let mut per_chrom: Vec<ChromMethDelta> = case
         .per_chrom
         .iter()
-        .map(|(chrom, cm)| {
-            let ctrl_mean = ctrl
-                .per_chrom
-                .get(chrom.as_str())
-                .map(|c| c.mean_methylation)
-                .unwrap_or(case.global_methylation_pct);
-            ChromMethDelta {
+        .filter_map(|(chrom, c)| {
+            let same = |k: &&String| normalize_chrom(k) == normalize_chrom(chrom);
+            let other = &control.per_chrom[control.per_chrom.keys().find(same)?];
+            Some(ChromMethDelta {
                 chrom: chrom.clone(),
-                case_mean: cm.mean_methylation,
-                control_mean: ctrl_mean,
-                delta: cm.mean_methylation - ctrl_mean,
-            }
+                case_mean: c.mean_methylation,
+                control_mean: other.mean_methylation,
+                delta: c.mean_methylation - other.mean_methylation,
+            })
         })
         .collect();
-    per_chrom.sort_unstable_by(|a, b| {
-        b.delta
-            .abs()
-            .partial_cmp(&a.delta.abs())
-            .unwrap_or(std::cmp::Ordering::Equal)
+    per_chrom.sort_by(|a, b| {
+        b.delta.abs().total_cmp(&a.delta.abs()).then_with(|| a.chrom.cmp(&b.chrom))
     });
-
-    let differentially_methylated: Vec<String> = per_chrom
-        .iter()
-        .filter(|d| d.delta.abs() >= delta_threshold)
-        .map(|d| d.chrom.clone())
-        .collect();
-
     EpigenomicsComparison {
         case_global_meth: case.global_methylation_pct,
-        control_global_meth: ctrl.global_methylation_pct,
-        delta_global_meth: delta_global,
+        control_global_meth: control.global_methylation_pct,
+        delta_global_meth: case.global_methylation_pct - control.global_methylation_pct,
         case_cpg_islands: case.cpg_islands.len(),
-        control_cpg_islands: ctrl.cpg_islands.len(),
+        control_cpg_islands: control.cpg_islands.len(),
+        differentially_methylated_chroms: per_chrom
+            .iter()
+            .filter(|d| d.delta.abs() >= threshold)
+            .map(|d| d.chrom.clone())
+            .collect(),
         per_chrom,
-        differentially_methylated_chroms: differentially_methylated,
     }
 }
 
-fn derive_comparison_insights(
-    g: &GenomicsComparison,
-    t: &TranscriptomicsComparison,
-    e: &EpigenomicsComparison,
-    cfg: &BioomicsConfig,
-) -> Vec<String> {
-    let mut insights = Vec::new();
+fn derive_insights(c: &ComparisonSummary, cfg: &CompareConfig) -> Vec<String> {
+    let (case, control) = (&c.case_label, &c.control_label);
+    let first = |names: &[String]| {
+        let more = if names.len() > 3 { ", …" } else { "" };
+        format!("{}{more}", names.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+    };
+    let mut out = Vec::new();
 
-    // Variant burden
-    if g.variant_burden_ratio > cfg.compare.variant_fc_threshold {
-        insights.push(format!(
-            "[WARN] {case} has {:.1}× higher variant burden than {ctrl} ({cv} vs {ctv} variants)",
-            g.variant_burden_ratio,
-            case = cfg.compare.case_label,
-            ctrl = cfg.compare.control_label,
-            cv = g.case_total_variants,
-            ctv = g.control_total_variants,
-        ));
-    } else if g.variant_burden_ratio < 1.0 / cfg.compare.variant_fc_threshold {
-        insights.push(format!(
-            "[INFO] {case} has fewer variants than {ctrl} (ratio={:.2})",
-            g.variant_burden_ratio,
-            case = cfg.compare.case_label,
-            ctrl = cfg.compare.control_label,
+    if let Some(g) = &c.genomics {
+        match g.variant_burden_ratio {
+            Some(r) if r > cfg.variant_fc_threshold => out.push(format!(
+                "{case} has {r:.1}× the variants of {control} ({} vs {}).",
+                g.case_total_variants, g.control_total_variants
+            )),
+            Some(r) if r < 1.0 / cfg.variant_fc_threshold => {
+                out.push(format!("{case} has fewer variants than {control} (ratio {r:.2})."))
+            }
+            _ => {}
+        }
+        if g.case_only_variants > 0 {
+            let genes = match g.case_only_genes.as_slice() {
+                [] => String::new(),
+                genes => format!(", with high-confidence variants in {}", first(genes)),
+            };
+            out.push(format!("{} variants occur only in {case}{genes}.", g.case_only_variants));
+        }
+        if g.case_titv > 0.0 && g.control_titv > 0.0 && (g.case_titv - g.control_titv).abs() > 0.3 {
+            out.push(format!(
+                "Ti/Tv differs: {:.2} in {case}, {:.2} in {control}.",
+                g.case_titv, g.control_titv
+            ));
+        }
+    }
+    if let Some(t) = &c.transcriptomics {
+        if t.n_gained > 0 {
+            out.push(format!("{} genes are expressed only in {case} ({}).", t.n_gained, first(&t.gained_genes)));
+        }
+        if t.n_lost > 0 {
+            out.push(format!("{} genes are expressed only in {control} ({}).", t.n_lost, first(&t.lost_genes)));
+        }
+    }
+    if let Some(e) = &c.epigenomics {
+        if e.delta_global_meth.abs() >= cfg.delta_meth_threshold {
+            out.push(format!(
+                "Global methylation is {:.1}% in {case} and {:.1}% in {control} ({:+.1} points).",
+                e.case_global_meth, e.control_global_meth, e.delta_global_meth
+            ));
+        }
+        if !e.differentially_methylated_chroms.is_empty() {
+            out.push(format!(
+                "{} chromosomes differ by at least {:.0} points of methylation ({}).",
+                e.differentially_methylated_chroms.len(),
+                cfg.delta_meth_threshold,
+                first(&e.differentially_methylated_chroms)
+            ));
+        }
+    }
+    if let Some(a) = &c.atac {
+        out.push(format!(
+            "{} open-chromatin peaks in {case}, {} in {control}.",
+            a.case_peaks, a.control_peaks
         ));
     }
+    out
+}
 
-    // Ti/Tv comparison
-    let titv_delta = (g.case_titv - g.control_titv).abs();
-    if titv_delta > 0.3 {
-        insights.push(format!(
-            "[INFO] Ti/Tv differs between groups: {case}={:.2}, {ctrl}={:.2}",
-            g.case_titv,
-            g.control_titv,
-            case = cfg.compare.case_label,
-            ctrl = cfg.compare.control_label,
-        ));
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use genomics_core::VariantRecord;
+    use transcriptomics_core::GeneStats;
 
-    // Gained/lost expression
-    if !t.gained_genes.is_empty() {
-        let sample: Vec<_> = t.gained_genes.iter().take(3).cloned().collect();
-        insights.push(format!(
-            "[INFO] {} genes gained in {case} top-expressed (e.g. {})",
-            t.gained_genes.len(),
-            sample.join(", "),
-            case = cfg.compare.case_label,
-        ));
-    }
-    if !t.lost_genes.is_empty() {
-        let sample: Vec<_> = t.lost_genes.iter().take(3).cloned().collect();
-        insights.push(format!(
-            "[INFO] {} genes lost from {ctrl} top-expressed (e.g. {})",
-            t.lost_genes.len(),
-            sample.join(", "),
-            ctrl = cfg.compare.control_label,
-        ));
-    }
-
-    // Global methylation shift
-    if e.delta_global_meth.abs() >= cfg.compare.delta_meth_threshold {
-        let direction = if e.delta_global_meth > 0.0 {
-            "hyper"
-        } else {
-            "hypo"
+    #[test]
+    fn variants_are_compared_by_allele() {
+        let g = |list: &[(&str, u64, &str)]| GenomicsSummary {
+            total_variants: list.len() as u64,
+            all_variants: list
+                .iter()
+                .map(|(c, pos, alt)| VariantRecord {
+                    chrom: c.to_string(),
+                    pos: *pos,
+                    ref_allele: "A".into(),
+                    alt_allele: alt.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
         };
-        insights.push(format!(
-            "[{}] Global {}methylation in {case}: {:.1}% vs {ctrl}: {:.1}% (Δ={:+.1}%)",
-            if e.delta_global_meth.abs() > 20.0 {
-                "CRIT"
-            } else {
-                "WARN"
-            },
-            direction,
-            e.case_global_meth,
-            e.control_global_meth,
-            e.delta_global_meth,
-            case = cfg.compare.case_label,
-            ctrl = cfg.compare.control_label,
-        ));
+        let d = diff_genomics(
+            &g(&[("chr1", 5, "G"), ("chr1", 9, "T"), ("chr2", 5, "G")]),
+            &g(&[("1", 5, "G"), ("1", 9, "C")]),
+        );
+        assert_eq!((d.shared_variants, d.case_only_variants, d.control_only_variants), (1, 2, 1));
+        assert_eq!(d.variant_burden_ratio, Some(1.5));
+        assert_eq!(diff_genomics(&g(&[("1", 5, "G")]), &g(&[])).variant_burden_ratio, None);
     }
 
-    // Differentially methylated chromosomes
-    if !e.differentially_methylated_chroms.is_empty() {
-        let n = e.differentially_methylated_chroms.len();
-        let sample: Vec<_> = e
-            .differentially_methylated_chroms
-            .iter()
-            .take(3)
-            .cloned()
-            .collect();
-        insights.push(format!(
-            "[INFO] {} chromosomes with |Δmeth| ≥ {:.0}% ({}{})",
-            n,
-            cfg.compare.delta_meth_threshold,
-            sample.join(", "),
-            if n > 3 { ", …" } else { "" },
-        ));
+    #[test]
+    fn unmeasured_genes_are_neither_gained_nor_lost() {
+        let t = |list: &[(&str, f64)]| TranscriptomicsSummary {
+            gene_stats: list
+                .iter()
+                .map(|(g, m)| (g.to_string(), GeneStats { mean: *m, std: 0.0, max: *m }))
+                .collect(),
+            ..Default::default()
+        };
+        let d = diff_transcriptomics(
+            &t(&[("ON", 9.0), ("OFF", 0.1), ("BOTH", 5.0), ("NEW", 7.0)]),
+            &t(&[("ON", 0.2), ("OFF", 8.0), ("BOTH", 6.0)]),
+            1.0,
+        );
+        assert_eq!((d.gained_genes, d.lost_genes), (vec!["ON".to_string()], vec!["OFF".to_string()]));
+        assert_eq!(d.shared_expressed_genes, 1);
     }
-
-    // CpG island difference
-    let cpg_delta = e.case_cpg_islands as i64 - e.control_cpg_islands as i64;
-    if cpg_delta.abs() > 5 {
-        insights.push(format!(
-            "[INFO] CpG islands: {case}={ci}, {ctrl}={cti} (Δ={cpg_delta:+})",
-            case = cfg.compare.case_label,
-            ctrl = cfg.compare.control_label,
-            ci = e.case_cpg_islands,
-            cti = e.control_cpg_islands,
-        ));
-    }
-
-    insights
 }

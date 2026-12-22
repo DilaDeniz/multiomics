@@ -45,6 +45,25 @@ impl AtacPeak {
     }
 }
 
+/// Run-time settings for the ATAC-seq analysis.
+#[derive(Debug, Clone)]
+pub struct AtacOptions {
+    /// Peaks with a weaker signal are ignored.
+    pub min_signal: f64,
+    /// Minimum –log10(q-value); peaks without a q-value are kept.
+    pub min_qvalue: f64,
+    /// Number of strongest peaks to report.
+    pub top_n_peaks: usize,
+    /// Records per parallel task; 0 = automatic.
+    pub chunk_size: usize,
+}
+
+impl Default for AtacOptions {
+    fn default() -> Self {
+        Self { min_signal: 0.0, min_qvalue: 0.0, top_n_peaks: 100, chunk_size: 0 }
+    }
+}
+
 /// Per-chromosome ATAC-seq statistics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChromPeakStats {
@@ -73,7 +92,7 @@ pub struct AtacSummary {
     pub median_signal_value: f64,
     /// Per-chromosome breakdown.
     pub per_chrom: AHashMap<String, ChromPeakStats>,
-    /// Top 100 peaks by signal value (descending).
+    /// Top peaks by signal value (descending; 100 unless configured).
     pub top_peaks: Vec<AtacPeak>,
     /// Fraction of peaks with width < 500 bp.
     pub fraction_narrow_peaks: f64,

@@ -12,12 +12,12 @@ path = "tests/deseq2_validation.rs"
 [dependencies]
 biomics_core      = { path = "../biomics_core" }
 anyhow            = { workspace = true }
-rayon             = { workspace = true }
 crossbeam-channel = { workspace = true }
 serde             = { workspace = true }
 log               = { workspace = true }
 ahash             = { workspace = true }
-memmap2           = { workspace = true }
-memchr            = { workspace = true }
-noodles-bam       = "0.68"
-noodles-sam       = "0.65"
+noodles-bam       = { workspace = true }
+noodles-sam       = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

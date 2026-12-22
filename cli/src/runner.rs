@@ -1,774 +1,538 @@
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
-use crossbeam_channel::unbounded;
+use crossbeam_channel::{unbounded, Sender};
 use rayon::ThreadPoolBuilder;
 
 use biomics_core::ProgressEvent;
-use epigenomics_core::{analyze_bed, EpigenomicsSummary};
-use genomics_core::{analyze_vcf, GenomicsSummary};
-use integration_layer::{run_integration, IntegrationSummary};
-use transcriptomics_core::{analyze_tsv, TranscriptomicsSummary};
+use epigenomics_core::{EpigenomicsOptions, EpigenomicsSummary};
+use genomics_core::cancer::compute_tmb;
+use genomics_core::reference::ref_concordance;
+use genomics_core::{GenomicsOptions, GenomicsSummary, ScoringFile, VcfOptions};
+use integration_layer::{run_integration_with, IntegrationOptions, IntegrationSummary, Modalities};
+use transcriptomics_core::{
+    significant_de, DeThresholds, Strandedness, TranscriptomicsOptions, TranscriptomicsSummary,
+};
 
-use crate::args::Cli;
+use crate::args::{Cli, Strand};
 use crate::compare::run_comparison;
-use crate::config::BioomicsConfig;
-use crate::context_detect::SampleContext;
-use crate::output::{build_multiqc_output, write_html_report, write_json, MultiQcOutput};
-use crate::tui::app::{Phase, SharedState};
+use crate::config::Config;
+use crate::context_detect::{DetectedAssay, DetectedSpecies, SampleContext};
+use crate::output::json::{
+    write_cells, write_diff_expr, write_gene_counts, write_json, write_psms, write_somatic_vcf,
+};
+use crate::output::write_html_report;
+use crate::results::{Results, SomaticReport};
+use crate::tui::app::{AppState, Phase, SharedState};
 
-/// Top-level pipeline orchestrator.
-///
-/// Phases 1–3 run concurrently via `std::thread::scope`; phase 4 (integration)
-/// depends on all three and runs sequentially after them.
-pub fn run_pipeline(
-    cli: &Cli,
-    cfg: &BioomicsConfig,
+pub fn genomics_options(cli: &Cli, cfg: &Config) -> GenomicsOptions {
+    GenomicsOptions {
+        vcf: VcfOptions { sample: cli.sample.clone(), include_filtered: cli.include_filtered },
+        high_impact_qual: cfg.genomics.high_impact_qual,
+        min_af: cfg.genomics.min_af,
+        max_high_impact: cfg.genomics.max_high_impact,
+        chunk_size: cfg.performance.chunk_size,
+    }
+}
+
+pub fn transcriptomics_options(cli: &Cli, cfg: &Config) -> TranscriptomicsOptions {
+    let c = &cfg.transcriptomics;
+    TranscriptomicsOptions {
+        expressed_tpm: c.expressed_tpm,
+        top_n_expressed: c.top_n_expressed,
+        max_de_genes: c.max_de_genes,
+        raw_counts: cli.raw_counts,
+        groups: (!cli.case_samples.is_empty())
+            .then(|| [cli.control_samples.clone(), cli.case_samples.clone()]),
+        chunk_size: cfg.performance.chunk_size,
+    }
+}
+
+pub fn epigenomics_options(cli: &Cli, cfg: &Config) -> EpigenomicsOptions {
+    let c = &cfg.epigenomics;
+    EpigenomicsOptions {
+        hypermeth_threshold: c.hypermeth_threshold,
+        hypometh_threshold: c.hypometh_threshold,
+        cpg_island_min_len: c.cpg_island_min_len,
+        cpg_island_min_cpoe: c.cpg_island_min_cpoe,
+        chronological_age: cli.chronological_age,
+        chunk_size: cfg.performance.chunk_size,
+    }
+}
+
+#[cfg(feature = "atac")]
+pub fn atac_options(cfg: &Config) -> atacseq_core::AtacOptions {
+    atacseq_core::AtacOptions {
+        min_signal: cfg.atac.min_signal,
+        min_qvalue: cfg.atac.min_qvalue,
+        top_n_peaks: cfg.atac.top_n_peaks,
+        chunk_size: cfg.performance.chunk_size,
+    }
+}
+
+pub fn de_thresholds(cfg: &Config) -> DeThresholds {
+    DeThresholds {
+        padj: cfg.transcriptomics.padj_threshold,
+        log2fc: cfg.transcriptomics.log2fc_threshold,
+        min_expression: cfg.transcriptomics.expressed_tpm,
+    }
+}
+
+fn integration_options(cli: &Cli, cfg: &Config) -> IntegrationOptions {
+    let i = &cfg.integration;
+    IntegrationOptions {
+        skip_ml: cli.no_ml,
+        de: de_thresholds(cfg),
+        titv_warn_below: cfg.genomics.titv_warn_below,
+        titv_warn_above: cfg.genomics.titv_warn_above,
+        global_meth_crit_below: cfg.epigenomics.global_meth_crit_below,
+        global_meth_warn_below: cfg.epigenomics.global_meth_warn_below,
+        hypermeth_threshold: cfg.epigenomics.hypermeth_threshold,
+        hypometh_threshold: cfg.epigenomics.hypometh_threshold,
+        correlation_insight_threshold: i.correlation_insight_threshold,
+        min_pathway_overlap: i.min_pathway_overlap,
+        top_n_pathways: i.top_n_pathways,
+        gsea_n_permutations: i.gsea_n_permutations,
+        gsea_min_size: i.gsea_min_size,
+        gsea_max_size: i.gsea_max_size,
+        gene_sets: Vec::new(),
+    }
+}
+
+/// Handle to the TUI, a no-op without one.
+#[derive(Clone)]
+struct Display {
     state: Option<SharedState>,
-    sample_context: Option<&SampleContext>,
-) -> Result<MultiQcOutput> {
-    let start = Instant::now();
+    max_insights: usize,
+}
 
-    // Push auto-detected context insights into TUI state
-    if let Some(ctx) = sample_context {
-        push_insight(
-            &state,
-            format!(
-                "[INFO] Auto-detected: {} {} {}",
-                ctx.species.as_str(),
-                ctx.genomics_assay.as_ref().map(|a| a.as_str()).unwrap_or(""),
-                ctx.suggested_preset
-                    .as_ref()
-                    .map(|p| format!("→ preset: {}", p.preset))
-                    .unwrap_or_default()
-            ),
-        );
-        for w in &ctx.concordance.warnings {
-            push_insight(&state, format!("[WARN] {}", w));
+impl Display {
+    fn update(&self, f: impl FnOnce(&mut AppState)) {
+        if let Some(mut s) = self.state.as_ref().and_then(|s| s.lock().ok()) {
+            f(&mut s);
         }
     }
 
-    let threads = cli.threads.unwrap_or_else(num_cpus);
+    fn insight(&self, level: &str, msg: impl AsRef<str>) {
+        let msg = msg.as_ref();
+        match level {
+            "INFO" => log::info!("{msg}"),
+            _ => log::warn!("{msg}"),
+        }
+        self.update(|s| s.push_insight(format!("[{level}] {msg}"), self.max_insights));
+    }
+}
+
+/// Run every requested analysis and write the reports.
+///
+/// The VCF, expression and methylation files are analysed concurrently, and a
+/// failure there aborts the run. Other modules are recorded in
+/// [`Results::failures`] when they fail, so that the rest is still reported.
+pub fn run_pipeline(
+    cli: &Cli,
+    cfg: &Config,
+    state: Option<SharedState>,
+    ctx: &SampleContext,
+) -> Result<Results> {
+    let start = Instant::now();
+    let ui = Display { state, max_insights: cfg.output.max_tui_insights };
+    if let Some(p) = &ctx.suggested_preset {
+        if cli.preset.is_none() {
+            ui.insight("INFO", format!("Consider --preset {}: {}", p.preset, p.reason));
+        }
+    }
+    for w in &ctx.warnings {
+        ui.insight("WARN", w);
+    }
+
+    let threads = match cli.threads {
+        Some(n) if n > 0 => n,
+        _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
+    };
     ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(cfg.performance.thread_stack_bytes)
         .build_global()
-        .ok();
-
+        .context("cannot start the worker threads")?;
     std::fs::create_dir_all(&cli.output)
         .with_context(|| format!("Cannot create output directory '{}'", cli.output.display()))?;
 
-    let (gtx, grx) = unbounded::<ProgressEvent>();
-    let (ttx, trx) = unbounded::<ProgressEvent>();
-    let (etx, erx) = unbounded::<ProgressEvent>();
+    let (genomics, transcriptomics, epigenomics) = run_primary(cli, cfg, &ui)?;
+    let mut r = Results { genomics, transcriptomics, epigenomics, threads, ..Default::default() };
 
-    set_phase(&state, Phase::Genomics);
+    if let Some(g) = &mut r.genomics {
+        let failures = finish_genomics(g, cli, ctx);
+        for f in &failures {
+            ui.insight("WARN", f);
+        }
+        r.failures.extend(failures);
+    }
+    run_optional_modules(cli, cfg, &ui, &mut r);
+    if cli.has_compare() {
+        let mut failures = std::mem::take(&mut r.failures);
+        r.comparison = attempt("Comparison", &ui, &mut failures, || run_comparison(cli, cfg, &r));
+        r.failures = failures;
+        for i in r.comparison.iter().flat_map(|c| &c.insights) {
+            ui.insight("INFO", i);
+        }
+    }
+    // Only the analyses above need every single variant.
+    if let Some(g) = &mut r.genomics {
+        g.all_variants = Vec::new();
+    }
+    push_headlines(&r, cfg, &ui);
 
-    // Phases 1–3 run in parallel; each is skipped if --skip-* flag is set
-    // or the corresponding input file was not provided.
-    let run_g = cli.genomics.is_some() && !cli.skip_genomics;
-    let run_t = cli.transcriptomics.is_some() && !cli.skip_transcriptomics;
-    let run_e = cli.epigenomics.is_some() && !cli.skip_epigenomics;
+    ui.update(|s| s.phase = Phase::Integration);
+    r.integration = integrate(cli, cfg, &ui, &mut r)?;
+    ui.update(|s| s.integration_pct = 100.0);
 
-    if !run_g { log::info!("Skipping genomics analysis"); }
-    if !run_t { log::info!("Skipping transcriptomics analysis"); }
-    if !run_e { log::info!("Skipping epigenomics analysis"); }
+    if let Some(de) = r.transcriptomics.as_ref().and_then(|t| t.diff_expr.as_ref()) {
+        write_diff_expr(de, &cli.output)?;
+    }
+    r.elapsed_secs = start.elapsed().as_secs_f64();
+    write_json(&r, cfg, ctx, &cli.output)?;
+    if !cli.json {
+        write_html_report(&r, cfg, ctx, &cli.output)?;
+    }
+    log::info!("Analysis complete in {:.1}s. Output: '{}'", r.elapsed_secs, cli.output.display());
+    ui.update(|s| s.phase = Phase::Done);
+    Ok(r)
+}
 
-    let (mut genomics, transcriptomics, epigenomics): (
-        GenomicsSummary,
-        TranscriptomicsSummary,
-        EpigenomicsSummary,
-    ) = {
-        let (gr, tr, er) = std::thread::scope(|s| {
-            let gh = s.spawn(|| {
-                if run_g {
-                    analyze_vcf(cli.genomics.as_deref().unwrap(), Some(&gtx))
-                } else {
-                    Ok(GenomicsSummary::default())
-                }
-            });
-            let th = s.spawn(|| {
-                if run_t {
-                    analyze_tsv(cli.transcriptomics.as_deref().unwrap(), Some(&ttx))
-                } else {
-                    Ok(TranscriptomicsSummary::default())
-                }
-            });
-            let eh = s.spawn(|| {
-                if run_e {
-                    analyze_bed(cli.epigenomics.as_deref().unwrap(), Some(&etx))
-                } else {
-                    Ok(EpigenomicsSummary::default())
-                }
-            });
-            (gh.join(), th.join(), eh.join())
+type Primary = (Option<GenomicsSummary>, Option<TranscriptomicsSummary>, Option<EpigenomicsSummary>);
+
+fn run_primary(cli: &Cli, cfg: &Config, ui: &Display) -> Result<Primary> {
+    ui.update(|s| s.phase = Phase::Primary);
+    let (vcf, tsv, bed) = (
+        cli.genomics.as_deref().filter(|_| !cli.skip_genomics),
+        cli.transcriptomics.as_deref().filter(|_| !cli.skip_transcriptomics),
+        cli.epigenomics.as_deref().filter(|_| !cli.skip_epigenomics),
+    );
+    std::thread::scope(|s| {
+        let g = s.spawn(|| {
+            let run = |p: &Path, tx: &_| genomics_core::analyze_vcf_with(p, &genomics_options(cli, cfg), Some(tx));
+            with_progress(vcf, ui, |s| &mut s.genomics, run)
         });
-        let g: GenomicsSummary = gr.map_err(|e| anyhow::anyhow!("Genomics thread panicked: {:?}", e))??;
-        let t: TranscriptomicsSummary = tr.map_err(|e| anyhow::anyhow!("Transcriptomics thread panicked: {:?}", e))??;
-        let e: EpigenomicsSummary = er.map_err(|e| anyhow::anyhow!("Epigenomics thread panicked: {:?}", e))??;
-        (g, t, e)
+        let t = s.spawn(|| {
+            let run = |p: &Path, tx: &_| {
+                transcriptomics_core::analyze_tsv_with(p, &transcriptomics_options(cli, cfg), Some(tx))
+            };
+            with_progress(tsv, ui, |s| &mut s.transcriptomics, run)
+        });
+        let e = s.spawn(|| {
+            let run =
+                |p: &Path, tx: &_| epigenomics_core::analyze_bed_with(p, &epigenomics_options(cli, cfg), Some(tx));
+            with_progress(bed, ui, |s| &mut s.epigenomics, run)
+        });
+        Ok((joined(g)?, joined(t)?, joined(e)?))
+    })
+}
+
+/// Result of a scoped thread; a panic carries on in this thread.
+fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+}
+
+/// Analyse `path`, if any, while its progress is shown live.
+fn with_progress<T>(
+    path: Option<&Path>,
+    ui: &Display,
+    gauge: impl Fn(&mut AppState) -> &mut crate::tui::app::Gauge + Sync,
+    run: impl FnOnce(&Path, &Sender<ProgressEvent>) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(path) = path else {
+        ui.update(|s| gauge(s).skipped = true);
+        return Ok(None);
     };
-
-    // Compute TMB using genome size from CLI flag, context detection, or default
-    {
-        let (genome_mb, genome_mb_source) = if let Some(mb) = cli.tmb_genome_mb {
-            (mb, "user-specified")
-        } else if let Some(ctx) = sample_context {
-            match ctx.genomics_assay.as_ref().map(|a| a.as_str()) {
-                Some("WGS") => (2800.0, "WGS (auto)"),
-                Some("WES") => (35.0, "WES (auto)"),
-                _ => (2800.0, "WGS (default)"),
+    let (tx, rx) = unbounded::<ProgressEvent>();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for ev in rx {
+                ui.update(|s| {
+                    let g = gauge(s);
+                    g.pct = ev.fraction() * 100.0;
+                    g.rps = ev.records_per_sec;
+                });
             }
-        } else {
-            (2800.0, "WGS (default)")
-        };
-        genomics.tmb = Some(genomics_core::cancer::compute_tmb(
-            genomics.total_variants,
-            genome_mb,
-            genome_mb_source,
-        ));
-        if let Some(ref tmb) = genomics.tmb {
-            log::info!(
-                "TMB: {:.2} mut/Mb ({} variants / {:.0} Mb) — {} [{}]",
-                tmb.tmb,
-                tmb.total_variants,
-                tmb.genome_mb,
-                tmb.tmb_class,
-                tmb.genome_mb_source,
-            );
-        }
+            ui.update(|s| gauge(s).pct = 100.0);
+        });
+        let result = run(path, &tx);
+        drop(tx);
+        result.with_context(|| format!("analysis of '{}' failed", path.display())).map(Some)
+    })
+}
+
+/// TMB, reference-guided analyses and polygenic scores. Returns failures.
+fn finish_genomics(g: &mut GenomicsSummary, cli: &Cli, ctx: &SampleContext) -> Vec<String> {
+    let mut failures = Vec::new();
+
+    let (genome_mb, source) = match (cli.tmb_genome_mb, ctx.genomics_assay) {
+        (Some(mb), _) => (mb, "user-specified"),
+        (None, Some(DetectedAssay::WholeExomeSeq)) => (35.0, "WES (auto)"),
+        (None, Some(DetectedAssay::WholeGenomeSeq)) => (2800.0, "WGS (auto)"),
+        _ => (2800.0, "WGS (assumed; set --tmb-genome-mb for exomes and panels)"),
+    };
+    let tmb = compute_tmb(g.total_variants, genome_mb, source);
+    let germline_like = tmb.is_germline_like();
+    // The human genome size says nothing about other species.
+    if ctx.species != DetectedSpecies::Plant || cli.tmb_genome_mb.is_some() {
+        g.tmb = Some(tmb);
     }
 
-    // Optional: reference-guided microhomology HRD scoring
-    if let (Some(ref ref_path), Some(_)) = (&cli.reference, &genomics.hrd) {
-        match genomics_core::cancer::compute_hrd_score_with_reference(
-            &genomics.high_impact,
-            ref_path,
-        ) {
-            Ok(hrd) => {
-                log::info!(
-                    "Reference-guided HRD: MH-frac={:.3}, score={:.4}, class={}",
-                    hrd.del_with_mh_frac,
-                    hrd.hrd_indel_score,
-                    hrd.hrd_class
-                );
-                genomics.hrd = Some(hrd);
-            }
-            Err(e) => log::warn!("Reference-based HRD scoring failed: {e:#}"),
-        }
-    }
-
-    // Optional: reference-guided 96-channel COSMIC signature deconvolution.
-    // Without a reference the 6-channel heuristic computed in the accumulator stands.
-    if let Some(ref ref_path) = cli.reference {
-        if genomics.cosmic_signatures.is_some() && !genomics.all_variants.is_empty() {
-            match genomics_core::cosmic::compute_mutational_signatures_with_reference(
-                &genomics.all_variants,
-                ref_path,
-            ) {
-                Ok(sig) => {
-                    log::info!(
-                        "Reference-guided COSMIC: {} ({} SNVs, cosine {:.3}) — {}",
-                        sig.method,
-                        sig.sbs96.as_ref().map(|s| s.total).unwrap_or(0),
-                        sig.reconstruction_cosine.unwrap_or(0.0),
-                        sig.summary,
-                    );
-                    genomics.cosmic_signatures = Some(sig);
+    if let Some(path) = &cli.reference {
+        match genomics_core::load_reference(path, &g.all_variants) {
+            Ok(refs) => {
+                let c = ref_concordance(&g.all_variants, &refs);
+                if c.checked == 0 || c.fraction() < 0.95 {
+                    failures.push(format!(
+                        "Reference-guided analysis skipped: '{}' does not match the VCF ({} of {} REF \
+                         alleles agree). Use the assembly the variants were called on.",
+                        path.display(),
+                        c.matched,
+                        c.checked
+                    ));
+                } else {
+                    let v = &g.all_variants;
+                    g.hrd = Some(genomics_core::compute_hrd_score_with_reference(v, &refs));
+                    g.msi = Some(genomics_core::compute_msi_with_reference(v, &refs, genome_mb, germline_like));
+                    g.cosmic_signatures =
+                        Some(genomics_core::cosmic::compute_mutational_signatures_with_context(v, &refs));
                 }
-                Err(e) => log::warn!("Reference-based COSMIC signature analysis failed: {e:#}"),
             }
+            Err(e) => failures.push(format!("Reference-guided analysis failed: {e:#}")),
         }
     }
 
-    // The full variant list is no longer needed after reference-guided analyses;
-    // release it before the integration and report phases.
-    genomics.all_variants = Vec::new();
-
-    drain_progress_channel(&grx, &state, |st, ev| {
-        st.genomics_pct = ev.fraction() * 100.0;
-        st.genomics_rps = ev.records_per_sec;
-    });
-    drain_progress_channel(&trx, &state, |st, ev| {
-        st.transcr_pct = ev.fraction() * 100.0;
-        st.transcr_rps = ev.records_per_sec;
-    });
-    drain_progress_channel(&erx, &state, |st, ev| {
-        st.epigen_pct = ev.fraction() * 100.0;
-        st.epigen_rps = ev.records_per_sec;
-    });
-    complete_progress(&state, |s| {
-        s.genomics_pct = 100.0;
-        s.transcr_pct = 100.0;
-        s.epigen_pct = 100.0;
-    });
-
-    // Optional: DESeq2 normalization on raw count input
-    if cli.raw_counts {
-        log::info!("DESeq2 size-factor normalization requested (--raw-counts)");
-        push_insight(
-            &state,
-            "[INFO] DESeq2 normalization applied to raw count matrix".to_string(),
-        );
+    let mut scores = Vec::new();
+    for path in &cli.prs_scores {
+        match ScoringFile::read(path) {
+            Ok(s) => match (&ctx.genome_build, canonical_build(&s.genome_build)) {
+                (Some(vcf), Some(score)) if vcf != score => failures.push(format!(
+                    "Polygenic score {} skipped: it uses {score} coordinates but the VCF is {vcf}",
+                    s.pgs_id
+                )),
+                _ => scores.push(s),
+            },
+            Err(e) => failures.push(format!("{e:#}")),
+        }
     }
+    if let Some(vcf) = cli.genomics.as_ref().filter(|_| !scores.is_empty()) {
+        match genomics_core::score_vcf(vcf, cli.sample.as_deref(), &scores) {
+            Ok(r) => g.prs_scores = r,
+            Err(e) => failures.push(format!("Polygenic scoring failed: {e:#}")),
+        }
+    }
+    failures
+}
 
-    // Optional: ATAC-seq narrowPeak analysis
+fn canonical_build(name: &str) -> Option<&'static str> {
+    let n = name.to_ascii_lowercase();
+    if n.contains("38") {
+        Some("GRCh38")
+    } else if n.contains("37") || n.contains("hg19") {
+        Some("GRCh37")
+    } else {
+        None
+    }
+}
+
+/// Run one optional module; a failure is recorded instead of aborting.
+fn attempt<T>(
+    name: &str,
+    ui: &Display,
+    failures: &mut Vec<String>,
+    f: impl FnOnce() -> Result<T>,
+) -> Option<T> {
+    log::info!("Running: {name}");
+    match f() {
+        Ok(v) => Some(v),
+        Err(e) => {
+            let msg = format!("{name} failed: {e:#}");
+            ui.insight("WARN", &msg);
+            failures.push(msg);
+            None
+        }
+    }
+}
+
+fn run_optional_modules(cli: &Cli, cfg: &Config, ui: &Display, r: &mut Results) {
+    ui.update(|s| s.phase = Phase::Modules);
+    let failures = &mut r.failures;
+
     #[cfg(feature = "atac")]
-    if let Some(ref atac_path) = cli.atac {
-        log::info!("Running ATAC-seq analysis: '{}'", atac_path.display());
-        match atacseq_core::analyze_narrowpeak(atac_path, None) {
-            Ok(atac) => {
-                push_insight(
-                    &state,
-                    format!(
-                        "[INFO] ATAC-seq: {} peaks, {:.0} median signal, {} chromosomes",
-                        atac.total_peaks,
-                        atac.median_signal_value,
-                        atac.per_chrom.len()
-                    ),
-                );
-                log::info!(
-                    "ATAC-seq: {} peaks, {:.0} median signal",
-                    atac.total_peaks,
-                    atac.median_signal_value
-                );
-            }
-            Err(e) => log::warn!("ATAC-seq analysis failed: {}", e),
-        }
+    if let Some(path) = &cli.atac {
+        r.atac = attempt("ATAC-seq analysis", ui, failures, || {
+            atacseq_core::analyze_narrowpeak_with(path, &atac_options(cfg), None)
+        });
     }
     #[cfg(not(feature = "atac"))]
     if cli.atac.is_some() {
-        log::warn!(
-            "--atac supplied but this binary was compiled without the 'atac' feature; ignoring"
-        );
-        push_insight(
-            &state,
-            "[WARN] ATAC-seq support not compiled in (rebuild with --features atac)".to_string(),
-        );
+        failures.push("--atac: this binary was built without the 'atac' feature".into());
     }
 
-    // Optional: CNV analysis from a dedicated VCF
     #[cfg(feature = "cnv")]
-    if let Some(ref cnv_path) = cli.cnv {
-        log::info!("Running CNV analysis: '{}'", cnv_path.display());
-        match genomics_core::parse_cnv_vcf(cnv_path) {
-            Ok(records) => {
-                let summary = genomics_core::summarize_cnv(&records);
-                push_insight(
-                    &state,
-                    format!(
-                        "[INFO] CNV: {} segments, {:.1}% genome altered, ploidy≈{:.2}",
-                        summary.total_segments,
-                        summary.fraction_genome_altered * 100.0,
-                        summary.estimated_ploidy,
-                    ),
-                );
-                log::info!(
-                    "CNV: {} segments ({} amp, {} del), FGA={:.1}%",
-                    summary.total_segments,
-                    summary.highamp_count + summary.lowamp_count,
-                    summary.homdel_count + summary.hetdel_count,
-                    summary.fraction_genome_altered * 100.0,
-                );
-            }
-            Err(e) => log::warn!("CNV analysis failed: {}", e),
-        }
+    if let Some(path) = &cli.cnv {
+        r.cnv = attempt("Copy-number analysis", ui, failures, || {
+            let records = genomics_core::parse_cnv_vcf(path)?;
+            anyhow::ensure!(!records.is_empty(), "no copy-number record in '{}'", path.display());
+            Ok(genomics_core::summarize_cnv(&records, genomics_core::genome_size_from_header(path)?))
+        });
     }
     #[cfg(not(feature = "cnv"))]
     if cli.cnv.is_some() {
-        log::warn!(
-            "--cnv supplied but this binary was compiled without the 'cnv' feature; ignoring"
-        );
-        push_insight(
-            &state,
-            "[WARN] CNV support not compiled in (rebuild with --features cnv)".to_string(),
-        );
+        failures.push("--cnv: this binary was built without the 'cnv' feature".into());
     }
 
-    // Optional: somatic variant calling from BAM pair
-    #[cfg(feature = "cnv")]
     if let (Some(tumor), Some(normal)) = (&cli.tumor_bam, &cli.normal_bam) {
-        use genomics_core::somatic::{call_somatic_from_bams, summarize_somatic};
-        match call_somatic_from_bams(tumor, normal, 13, 20, cli.somatic_min_lod, 2.2, 0.1, 8) {
-            Ok(calls) => {
-                let summary = summarize_somatic(&calls);
-                log::info!(
-                    "Somatic: {} PASS calls, Ti/Tv={:.2}",
-                    summary.pass_count,
-                    summary.titv_ratio
-                );
-            }
-            Err(e) => log::warn!("Somatic calling failed: {e}"),
-        }
+        r.somatic = attempt("Somatic variant calling", ui, failures, || {
+            let calls = genomics_core::call_somatic_from_bams(
+                tumor,
+                normal,
+                13,
+                20,
+                cli.somatic_min_lod,
+                2.2,
+                0.1,
+                8,
+            )?;
+            let summary = genomics_core::summarize_somatic(&calls);
+            write_somatic_vcf(&calls, &cli.output)?;
+            Ok(SomaticReport { summary, calls: calls.into_iter().filter(|c| c.pass).collect() })
+        });
     }
 
-    // Optional: single-cell RNA-seq with UMAP
-    if let Some(scrna_dir) = &cli.scrna {
-        if cli.skip_scrna {
-            log::info!("Skipping scRNA-seq analysis (--skip-scrna)");
-        } else {
-            use scrna_core::{
-                hvg::select_hvg,
-                io::mex::parse_10x_mex,
-                normalize::log_normalize,
-                qc::{compute_qc, default_qc_filter},
-                umap::umap_from_pca,
-            };
-            log::info!("Running scRNA-seq analysis: '{}'", scrna_dir.display());
-            match parse_10x_mex(scrna_dir) {
-                Ok(matrix) => {
-                    let n_cells = matrix.n_cols;
-                    let n_genes = matrix.n_rows;
-                    log::info!("scRNA: {} cells, {} genes parsed", n_cells, n_genes);
-                    let mut qc_metrics = compute_qc(&matrix);
-                    default_qc_filter(&mut qc_metrics);
-                    match log_normalize(&matrix, &vec![1.0f64; n_cells]) {
-                        Ok(norm) => {
-                            let hvg_idx = select_hvg(&norm, 2000.min(n_genes));
-                            log::info!("scRNA: {} HVGs selected", hvg_idx.len());
-                            if cli.no_umap {
-                                log::info!("Skipping UMAP embedding (--no-umap)");
-                            } else {
-                                let n_components = 10usize;
-                                let pca = ndarray::Array2::<f64>::zeros((n_cells, n_components));
-                                // Use GPU-accelerated UMAP when available and not disabled
-                                let umap_result = if cfg!(feature = "gpu") && !cli.no_gpu {
-                                    scrna_core::umap_gpu::run_umap_gpu(
-                                        &pca,
-                                        cli.umap_neighbors,
-                                        200,
-                                        0.1,
-                                        1.0,
-                                        42,
-                                    )
-                                } else {
-                                    umap_from_pca(&pca, cli.umap_neighbors, 200)
-                                };
-                                match umap_result {
-                                    Ok(umap) => {
-                                        log::info!(
-                                            "scRNA: UMAP computed ({} epochs, {} cells)",
-                                            umap.n_epochs,
-                                            umap.embedding.nrows()
-                                        );
-                                        push_insight(
-                                            &state,
-                                            format!(
-                                                "[INFO] scRNA: UMAP complete — {} cells",
-                                                umap.embedding.nrows()
-                                            ),
-                                        );
-                                    }
-                                    Err(e) => log::warn!("UMAP failed: {e}"),
-                                }
-                            }
-                        }
-                        Err(e) => log::warn!("scRNA normalization failed: {e}"),
-                    }
-                }
-                Err(e) => log::warn!("scRNA MEX parsing failed: {e}"),
-            }
-        }
+    if let Some(dir) = cli.scrna.as_ref().filter(|_| !cli.skip_scrna) {
+        let opts = scrna_core::ScrnaOptions {
+            leiden_resolution: cli.leiden_resolution,
+            umap_neighbors: (!cli.no_umap).then_some(cli.umap_neighbors),
+            use_gpu: !cli.no_gpu,
+            ..Default::default()
+        };
+        r.scrna = attempt("Single-cell analysis", ui, failures, || {
+            let s = scrna_core::run_scrna_pipeline_with(dir, &opts)?;
+            write_cells(&s, &cli.output)?;
+            Ok(s)
+        });
     }
 
-    // Optional: gene quantification from BAM + GTF
-    if let (Some(bam_path), Some(gtf_path)) = (&cli.bam, &cli.gtf) {
-        use transcriptomics_core::{quantify, summarize_quant};
-        log::info!(
-            "Running gene quantification: BAM='{}', GTF='{}'",
-            bam_path.display(),
-            gtf_path.display()
-        );
-        match quantify(bam_path, gtf_path, "unstranded", 10) {
-            Ok(counts) => {
-                let total_reads: u64 = counts.values().sum();
-                let summary = summarize_quant(&counts, total_reads);
-                log::info!(
-                    "Quant: {} genes detected, {:.1}% assigned, top gene: {}",
-                    summary.n_genes_detected,
-                    summary.assignment_rate * 100.0,
-                    summary
-                        .top_genes
-                        .first()
-                        .map(|(g, _)| g.as_str())
-                        .unwrap_or("none"),
-                );
-                push_insight(
-                    &state,
-                    format!(
-                        "[INFO] Quant: {} genes detected, {:.1}% reads assigned",
-                        summary.n_genes_detected,
-                        summary.assignment_rate * 100.0,
-                    ),
-                );
-            }
-            Err(e) => log::warn!("Gene quantification failed: {e}"),
-        }
+    if let (Some(bam), Some(gtf)) = (&cli.bam, &cli.gtf) {
+        let strandedness = match cli.strandedness {
+            Strand::Unstranded => Strandedness::Unstranded,
+            Strand::Forward => Strandedness::Forward,
+            Strand::Reverse => Strandedness::Reverse,
+        };
+        r.quant = attempt("Gene quantification", ui, failures, || {
+            let (genes, counts) = transcriptomics_core::quantify(bam, gtf, strandedness, 10)?;
+            write_gene_counts(&genes, &counts, &cli.output)?;
+            Ok(transcriptomics_core::summarize_quant(&genes, &counts))
+        });
     }
 
-    // Optional: FASTQ QC
-    if let Some(ref fastq_path) = cli.fastq {
-        log::info!("Running FASTQ QC: '{}'", fastq_path.display());
-        match genomics_core::parse_fastq(fastq_path) {
-            Ok(fq) => {
-                log::info!(
-                    "FASTQ: {} reads, {:.1}% GC, {:.1}% Q30",
-                    fq.total_reads,
-                    fq.gc_content_pct,
-                    fq.q30_pct
-                );
-                push_insight(
-                    &state,
-                    format!(
-                        "[INFO] FASTQ: {} reads, GC={:.1}%, Q30={:.1}%",
-                        fq.total_reads, fq.gc_content_pct, fq.q30_pct
-                    ),
-                );
-            }
-            Err(e) => log::warn!("FASTQ analysis failed: {}", e),
-        }
+    if let Some(path) = &cli.fastq {
+        r.fastq = attempt("FASTQ QC", ui, failures, || genomics_core::parse_fastq(path));
     }
 
-    // Optional: proteomics database search (single or multi-file)
-    let proteomics_summary = if cli.skip_proteomics {
-        log::info!("Skipping proteomics analysis (--skip-proteomics)");
-        None
-    } else if let Some(fasta_path) = &cli.fasta {
-        // Collect mzML paths: explicit files + optional directory expansion.
-        let mut mzml_paths: Vec<std::path::PathBuf> = cli.proteomics.clone();
-        if let Some(dir) = &cli.proteomics_dir {
-            mzml_paths.extend(collect_mzml_dir(dir));
-        }
-
-        if !mzml_paths.is_empty() {
-            log::info!(
-                "Running proteomics: {} mzML file(s), FASTA='{}'",
-                mzml_paths.len(),
-                fasta_path.display()
-            );
-
-            // Read all mzML files; use rayon for parallel I/O on large sets.
-            let read_results: Vec<anyhow::Result<Vec<u8>>> = mzml_paths
+    if let Some(fasta) = cli.fasta.as_ref().filter(|_| !cli.skip_proteomics) {
+        r.proteomics = attempt("Proteomics search", ui, failures, || {
+            let mut paths = cli.proteomics.clone();
+            if let Some(dir) = &cli.proteomics_dir {
+                paths.extend(mzml_files(dir)?);
+            }
+            let spectra: Vec<Vec<u8>> = paths
                 .iter()
-                .map(|p| std::fs::read(p).with_context(|| format!("reading mzML: {}", p.display())))
-                .collect();
-
-            let mut mzml_bufs: Vec<Vec<u8>> = Vec::with_capacity(mzml_paths.len());
-            for result in read_results {
-                match result {
-                    Ok(buf) => mzml_bufs.push(buf),
-                    Err(e) => {
-                        log::warn!("Skipping mzML file: {e:#}");
-                    }
-                }
-            }
-
-            let fasta_data = std::fs::read(fasta_path)
-                .with_context(|| format!("reading FASTA: {}", fasta_path.display()))?;
-
-            let mzml_slices: Vec<&[u8]> = mzml_bufs.iter().map(|b| b.as_slice()).collect();
-
-            match proteomics_core::run_proteomics_multi(
-                &mzml_slices,
-                &fasta_data,
+                .map(|p| std::fs::read(p).with_context(|| format!("reading '{}'", p.display())))
+                .collect::<Result<_>>()?;
+            let slices: Vec<&[u8]> = spectra.iter().map(Vec::as_slice).collect();
+            let fasta = biomics_core::open_input(fasta)?;
+            let p = proteomics_core::run_proteomics_multi(
+                &slices,
+                &fasta,
                 cli.proteomics_fdr,
                 cli.phospho_max_sites,
-            ) {
-                Ok(prot) => {
-                    push_insight(
-                        &state,
-                        format!(
-                            "[INFO] Proteomics: {} PSMs, {} peptides, {} proteins at {:.0}% FDR",
-                            prot.n_psms_1pct,
-                            prot.n_peptides_1pct,
-                            prot.n_proteins_1pct,
-                            cli.proteomics_fdr * 100.0,
-                        ),
-                    );
-                    if let Some(top) = prot.top_proteins.first() {
-                        push_insight(
-                            &state,
-                            format!(
-                                "[INFO] Top protein: {} ({} PSMs, score={:.1})",
-                                top.protein, top.n_psms, top.top_score
-                            ),
-                        );
-                    }
-                    Some(prot)
-                }
-                Err(e) => {
-                    log::warn!("Proteomics search failed: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    push_genomics_insights(&genomics, &state);
-    push_transcriptomics_insights(&transcriptomics, &state);
-    push_epigenomics_insights(&epigenomics, &state);
-
-    // Optional: custom GMT pathway loading
-    let gmt_pathways = if let Some(ref gmt_path) = cli.gmt {
-        log::info!("Loading GMT pathways: '{}'", gmt_path.display());
-        match integration_layer::parse_gmt(gmt_path) {
-            Ok(pathways) => {
-                push_insight(
-                    &state,
-                    format!("[INFO] GMT: {} custom pathways loaded", pathways.len()),
-                );
-                pathways
-            }
-            Err(e) => {
-                log::warn!("GMT pathway loading failed: {}", e);
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    // Phase 4: Integration
-    let integration = if cli.no_ml {
-        log::info!("Skipping ML integration layer (--no-ml)");
-        IntegrationSummary::empty()
-    } else {
-        set_phase(&state, Phase::Integration);
-        log::info!("Running integration layer");
-        let result = run_integration(&genomics, &transcriptomics, &epigenomics, false)?;
-        complete_progress(&state, |s| {
-            s.integration_pct = 100.0;
+            )?;
+            write_psms(&p.psms, &cli.output)?;
+            Ok(p)
         });
-        push_integration_insights(&result, &state);
+    }
+}
 
-        // GMT enrichment on top of built-in pathways
-        if !gmt_pathways.is_empty() {
-            let query_genes: Vec<String> = genomics.high_impact_genes.clone();
-            let gmt_hits =
-                integration_layer::gmt_enrichment_analysis(&query_genes, &gmt_pathways, 1);
-            if let Some(top) = gmt_hits.first() {
-                push_insight(
-                    &state,
-                    format!(
-                        "[INFO] GMT top pathway: {} (padj={:.3})",
-                        top.pathway_name, top.padj
-                    ),
-                );
-            }
-        }
-
-        result
+fn integrate(cli: &Cli, cfg: &Config, ui: &Display, r: &mut Results) -> Result<IntegrationSummary> {
+    let mut opts = integration_options(cli, cfg);
+    if let Some(path) = &cli.gmt {
+        let sets = attempt("GMT gene sets", ui, &mut r.failures, || integration_layer::parse_gmt(path));
+        opts.gene_sets = sets.unwrap_or_default();
+    }
+    let modalities = Modalities {
+        genomics: r.genomics.as_ref(),
+        transcriptomics: r.transcriptomics.as_ref(),
+        epigenomics: r.epigenomics.as_ref(),
     };
-
-    // Optional: comparison mode (tumor-vs-normal / treatment-vs-control)
-    if cli.has_compare() {
-        log::info!("Running comparison mode");
-        match run_comparison(cli, cfg, &genomics, &transcriptomics, &epigenomics) {
-            Ok(cmp) => {
-                for insight in &cmp.insights {
-                    push_insight(&state, insight.clone());
-                }
-                log::info!(
-                    "Comparison: variant burden ratio={:.2}, Δmeth={:+.1}%",
-                    cmp.genomics.variant_burden_ratio,
-                    cmp.epigenomics.delta_global_meth,
-                );
-            }
-            Err(e) => log::warn!("Comparison failed: {:#}", e),
-        }
+    let summary = run_integration_with(modalities, &opts)?;
+    // Reversed, because the display lists the newest message first.
+    for i in summary.insights.iter().take(5).rev() {
+        ui.insight(i.level.as_str(), &i.message);
     }
-
-    let elapsed_secs = start.elapsed().as_secs();
-    let output = build_multiqc_output(
-        &genomics,
-        &transcriptomics,
-        &epigenomics,
-        &integration,
-        threads,
-        elapsed_secs,
-    );
-
-    write_json(&output, &cli.output)?;
-
-    if !cli.json {
-        write_html_report(
-            &genomics,
-            &transcriptomics,
-            &epigenomics,
-            &integration,
-            proteomics_summary.as_ref(),
-            sample_context,
-            Utc::now(),
-            &cli.output,
-        )?;
-    }
-
-    log::info!(
-        "Analysis complete in {:.1}s. Output: '{}'",
-        elapsed_secs,
-        cli.output.display()
-    );
-
-    set_phase(&state, Phase::Done);
-    if let Some(ref s) = state {
-        if let Ok(mut lock) = s.lock() {
-            lock.done = true;
-        }
-    }
-
-    Ok(output)
+    Ok(summary)
 }
 
-fn set_phase(state: &Option<SharedState>, phase: Phase) {
-    if let Some(s) = state {
-        if let Ok(mut lock) = s.lock() {
-            lock.phase = phase;
-        }
+fn push_headlines(r: &Results, cfg: &Config, ui: &Display) {
+    if let Some(g) = &r.genomics {
+        ui.insight("INFO", format!("Genomics: {} variants, Ti/Tv {:.2}", g.total_variants, g.titv_ratio));
     }
-}
-
-fn complete_progress<F: Fn(&mut crate::tui::app::AppState)>(state: &Option<SharedState>, f: F) {
-    if let Some(s) = state {
-        if let Ok(mut lock) = s.lock() {
-            f(&mut lock);
-        }
-    }
-}
-
-fn drain_progress_channel<F>(
-    rx: &crossbeam_channel::Receiver<ProgressEvent>,
-    state: &Option<SharedState>,
-    mut update: F,
-) where
-    F: FnMut(&mut crate::tui::app::AppState, &ProgressEvent),
-{
-    for ev in rx.try_iter() {
-        if let Some(s) = state {
-            if let Ok(mut lock) = s.lock() {
-                update(&mut lock, &ev);
-            }
-        }
-    }
-}
-
-fn push_insight(state: &Option<SharedState>, msg: String) {
-    if let Some(s) = state {
-        if let Ok(mut lock) = s.lock() {
-            lock.push_insight(msg);
-        }
-    }
-}
-
-fn push_genomics_insights(g: &GenomicsSummary, state: &Option<SharedState>) {
-    push_insight(
-        state,
-        format!(
-            "[INFO] Genomics: {} variants, Ti/Tv={:.2}",
-            g.total_variants, g.titv_ratio
-        ),
-    );
-    if !g.high_impact_genes.is_empty() {
-        let genes: Vec<_> = g.high_impact_genes.iter().take(3).cloned().collect();
-        push_insight(
-            state,
-            format!("[WARN] High-impact genes: {}", genes.join(", ")),
+    if let Some(t) = &r.transcriptomics {
+        let de = t.diff_expr.as_deref().map_or(0, |de| significant_de(de, &de_thresholds(cfg)).len());
+        ui.insight(
+            "INFO",
+            format!("Transcriptomics: {}/{} genes expressed, {de} differential", t.expressed_genes, t.total_genes),
         );
     }
+    if let Some(e) = &r.epigenomics {
+        ui.insight(
+            "INFO",
+            format!("Epigenomics: {:.1}% methylation at {} sites", e.global_methylation_pct, e.total_sites),
+        );
+    }
+    #[cfg(feature = "atac")]
+    if let Some(a) = &r.atac {
+        ui.insight("INFO", format!("ATAC-seq: {} peaks", a.total_peaks));
+    }
+    if let Some(c) = &r.cnv {
+        ui.insight(
+            "INFO",
+            format!("CNV: {} segments, ploidy {:.2}", c.total_segments, c.estimated_ploidy),
+        );
+    }
+    if let Some(s) = &r.somatic {
+        ui.insight("INFO", format!("Somatic calling: {} calls pass", s.summary.pass_count));
+    }
+    if let Some(q) = &r.quant {
+        ui.insight(
+            "INFO",
+            format!("Quantification: {:.1}% of reads assigned to genes", q.assignment_rate * 100.0),
+        );
+    }
+    if let Some(f) = &r.fastq {
+        ui.insight("INFO", format!("FASTQ: {} reads, {:.1}% Q30", f.total_reads, f.q30_pct));
+    }
+    if let Some(s) = &r.scrna {
+        ui.insight("INFO", format!("Single cell: {} cells in {} clusters", s.n_cells_after_qc, s.n_clusters));
+    }
+    if let Some(p) = &r.proteomics {
+        ui.insight("INFO", format!("Proteomics: {} proteins from {} PSMs", p.n_proteins_1pct, p.n_psms_1pct));
+    }
 }
 
-fn push_transcriptomics_insights(t: &TranscriptomicsSummary, state: &Option<SharedState>) {
-    push_insight(
-        state,
-        format!(
-            "[INFO] Transcriptomics: {}/{} genes expressed (TPM≥1)",
-            t.expressed_genes, t.total_genes
-        ),
-    );
-    if let Some(ref de) = t.diff_expr {
-        let sig = de.iter().filter(|r| r.padj < 0.05).count();
-        if sig > 0 {
-            push_insight(
-                state,
-                format!("[INFO] DE: {} genes significant (padj<0.05)", sig),
-            );
+/// All `*.mzML` files of a directory, sorted by name.
+fn mzml_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading '{}'", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mzml")) {
+            paths.push(path);
         }
     }
-}
-
-fn push_epigenomics_insights(e: &EpigenomicsSummary, state: &Option<SharedState>) {
-    let level = if e.global_methylation_pct < 40.0 {
-        "[CRIT]"
-    } else {
-        "[INFO]"
-    };
-    push_insight(
-        state,
-        format!(
-            "{} Global methylation: {:.1}%",
-            level, e.global_methylation_pct
-        ),
-    );
-    let n_islands = e.cpg_islands.len();
-    if n_islands > 0 {
-        push_insight(state, format!("[INFO] {} CpG islands detected", n_islands));
-    }
-}
-
-fn push_integration_insights(i: &IntegrationSummary, state: &Option<SharedState>) {
-    for insight in i.insights.iter().take(3) {
-        let tag = insight.level.as_str();
-        push_insight(
-            state,
-            format!("[{}] {}", tag, truncate(&insight.message, 80)),
-        );
-    }
-    if let Some(top) = i.top_pathways.first() {
-        push_insight(
-            state,
-            format!(
-                "[INFO] Top pathway: {} (padj={:.3})",
-                top.pathway_name, top.padj
-            ),
-        );
-    }
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        s
-    } else {
-        &s[..max]
-    }
-}
-
-fn num_cpus() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-}
-
-/// Collect all *.mzML / *.mzml files from a directory (non-recursive).
-fn collect_mzml_dir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        log::warn!("Cannot read proteomics-dir: {}", dir.display());
-        return Vec::new();
-    };
-    let mut paths: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("mzml"))
-                    .unwrap_or(false)
-        })
-        .collect();
-    paths.sort(); // deterministic order
-    paths
+    anyhow::ensure!(!paths.is_empty(), "no mzML file in '{}'", dir.display());
+    paths.sort();
+    Ok(paths)
 }

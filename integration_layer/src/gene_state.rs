@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
-use epigenomics_core::EpigenomicsSummary;
-use genomics_core::GenomicsSummary;
-use transcriptomics_core::{DiffExprResult, TranscriptomicsSummary};
+use transcriptomics_core::{significant_de, DeThresholds, DiffExprResult};
 
 use crate::paradox::{GeneParadox, ParadoxKind};
+use crate::Modalities;
 
 /// Regulatory state of a gene derived from its multi-modal molecular profile.
 ///
@@ -26,7 +25,7 @@ pub enum GeneState {
     /// Conflicting marks reminiscent of bivalent stem-cell promoters.
     Bivalent,
     /// Carries a high-impact variant that co-occurs with significant differential
-    /// expression (|log2FC| > 1, padj < 0.05). Variant likely drives expression change.
+    /// expression. The variant may drive the expression change.
     VariantDriven,
     /// Multi-modal contradiction detected (e.g., methylated but expressed).
     /// See the paradox report for details.
@@ -84,7 +83,7 @@ pub struct GeneRegulatoryProfile {
     pub mean_tpm: Option<f64>,
     /// Mean methylation at annotated CpG sites (None if not in BED annotation).
     pub mean_methylation: Option<f64>,
-    /// Whether a high-impact variant (QUAL > 30) is present.
+    /// Whether a high-impact variant is present.
     pub has_variant: bool,
     /// Max QUAL among variants for this gene.
     pub max_variant_qual: Option<f32>,
@@ -98,83 +97,76 @@ pub struct GeneRegulatoryProfile {
 
 /// Classify every gene that appears in at least one modality into a regulatory state.
 ///
-/// Returns profiles sorted by state priority (VariantDriven, Paradoxical first),
-/// then by mean_tpm descending within each state.
+/// Returns all profiles sorted by state priority (VariantDriven, Paradoxical
+/// first), then by mean TPM descending, then by name.
 pub fn classify_gene_states(
-    genomics: &GenomicsSummary,
-    transcr: &TranscriptomicsSummary,
-    epigen: &EpigenomicsSummary,
+    m: &Modalities,
     paradoxes: &[GeneParadox],
+    de_cutoffs: &DeThresholds,
 ) -> Vec<GeneRegulatoryProfile> {
-    // 1. Build set of paradoxical genes (MethylatedButExpressed only — clearest regulatory paradox)
+    // MethylatedButExpressed is the clearest regulatory paradox
     let paradox_genes: HashSet<&str> = paradoxes
         .iter()
         .filter(|p| p.kind == ParadoxKind::MethylatedButExpressed)
         .map(|p| p.gene.as_str())
         .collect();
 
-    // 2. Build variant gene set and gene → max QUAL map from high_impact Vec
     let mut gene_max_qual: HashMap<&str, f32> = HashMap::new();
-    for v in &genomics.high_impact {
-        if let Some(ref g) = v.gene {
-            let entry = gene_max_qual.entry(g.as_str()).or_insert(0.0_f32);
-            if v.qual > *entry {
-                *entry = v.qual;
+    let mut variant_gene_set: HashSet<&str> = HashSet::new();
+    if let Some(g) = m.genomics {
+        variant_gene_set.extend(g.high_impact_genes.iter().map(String::as_str));
+        for v in &g.high_impact {
+            if let Some(gene) = &v.gene {
+                let q = gene_max_qual.entry(gene).or_insert(0.0);
+                *q = q.max(v.qual);
             }
         }
     }
-    // Also index high_impact_genes as a HashSet (may include genes without QUAL record)
-    let variant_gene_set: HashSet<&str> = genomics
-        .high_impact_genes
+
+    let de = m.transcriptomics.and_then(|t| t.diff_expr.as_deref()).unwrap_or_default();
+    let de_map: HashMap<&str, &DiffExprResult> = de.iter().map(|r| (r.gene_id.as_str(), r)).collect();
+    let de_significant: HashSet<&str> = if de.iter().any(|r| !r.padj.is_nan()) {
+        significant_de(de, de_cutoffs).into_iter().map(|r| r.gene_id.as_str()).collect()
+    } else {
+        HashSet::new()
+    };
+
+    let no_stats = Default::default();
+    let gene_stats = m.transcriptomics.map_or(&no_stats, |t| &t.gene_stats);
+    let no_methylation = Default::default();
+    let methylation = m.epigenomics.map_or(&no_methylation, |e| &e.gene_methylation);
+
+    let all_genes: HashSet<&str> = variant_gene_set
         .iter()
-        .map(|s| s.as_str())
+        .copied()
+        .chain(gene_stats.keys().map(String::as_str))
+        .chain(methylation.keys().map(String::as_str))
         .collect();
 
-    // 3. Build HashMap<gene, &DiffExprResult> from transcr.diff_expr
-    let de_map: HashMap<&str, &DiffExprResult> =
-        if let Some(ref de) = transcr.diff_expr {
-            de.iter().map(|r| (r.gene_id.as_str(), r)).collect()
-        } else {
-            HashMap::new()
-        };
-
-    // 4. Collect all genes seen in any modality
-    let mut all_genes: HashSet<String> = HashSet::new();
-    for g in transcr.gene_stats.keys() {
-        all_genes.insert(g.clone());
-    }
-    for g in &genomics.high_impact_genes {
-        all_genes.insert(g.clone());
-    }
-    for g in epigen.gene_methylation.keys() {
-        all_genes.insert(g.clone());
-    }
-
-    // 5. Classify each gene
+    // Classify each gene
     let mut profiles: Vec<GeneRegulatoryProfile> = all_genes
         .into_iter()
         .map(|gene| {
-            let mean_tpm = transcr.gene_stats.get(&gene).map(|s| s.mean);
-            let mean_meth = epigen.gene_methylation.get(&gene).copied();
-            let has_variant = variant_gene_set.contains(gene.as_str());
-            let max_variant_qual = gene_max_qual.get(gene.as_str()).copied();
-            let de = de_map.get(gene.as_str()).copied();
+            let mean_tpm = gene_stats.get(gene).map(|s| s.mean);
+            let mean_meth = methylation.get(gene).copied();
+            let has_variant = variant_gene_set.contains(gene);
+            let max_variant_qual = gene_max_qual.get(gene).copied();
+            let de = de_map.get(gene).copied();
             let log2_fold_change = de.map(|d| d.log2_fold_change);
-            let padj = de.map(|d| d.padj);
+            let padj = de.map(|d| d.padj).filter(|p| !p.is_nan());
 
             let state = classify_single_gene(
-                gene.as_str(),
                 mean_tpm,
                 mean_meth,
                 has_variant,
-                de,
-                &paradox_genes,
+                de_significant.contains(gene),
+                paradox_genes.contains(gene),
             );
 
             let description = build_description(&state, mean_tpm, mean_meth, max_variant_qual, log2_fold_change, padj);
 
             GeneRegulatoryProfile {
-                gene,
+                gene: gene.to_string(),
                 state,
                 mean_tpm,
                 mean_methylation: mean_meth,
@@ -187,7 +179,7 @@ pub fn classify_gene_states(
         })
         .collect();
 
-    // 7. Sort: by state priority ascending, then mean_tpm descending within each group
+    // Sort: by state priority ascending, then mean_tpm descending within each group
     profiles.sort_by(|a, b| {
         let pa = a.state.priority();
         let pb = b.state.priority();
@@ -196,39 +188,28 @@ pub fn classify_gene_states(
             let tb = b.mean_tpm.unwrap_or(0.0);
             tb.partial_cmp(&ta)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.gene.cmp(&b.gene))
         })
     });
-
-    // 8. Cap at 500 genes
-    profiles.truncate(500);
 
     profiles
 }
 
 /// Classify a single gene into a GeneState using the priority logic.
 fn classify_single_gene(
-    gene: &str,
     mean_tpm: Option<f64>,
     mean_meth: Option<f64>,
     has_variant: bool,
-    de: Option<&DiffExprResult>,
-    paradox_genes: &HashSet<&str>,
+    is_de: bool,
+    is_paradoxical: bool,
 ) -> GeneState {
-    // VARIANT_DRIVEN: variant + significant DE (|log2FC| > 1, padj < 0.05)
-    if has_variant
-        && de
-            .map(|d| {
-                !d.padj.is_nan()
-                    && d.padj < 0.05
-                    && d.log2_fold_change.abs() > 1.0
-            })
-            .unwrap_or(false)
-    {
+    // VARIANT_DRIVEN: variant + significant DE
+    if has_variant && is_de {
         return GeneState::VariantDriven;
     }
 
     // PARADOXICAL: MethylatedButExpressed flagged
-    if paradox_genes.contains(gene) {
+    if is_paradoxical {
         return GeneState::Paradoxical;
     }
 
@@ -281,16 +262,16 @@ fn build_description(
         GeneState::Active => {
             let tpm_str = mean_tpm.map(|t| format!("TPM={t:.1}")).unwrap_or_else(|| "TPM=N/A".to_string());
             let meth_str = mean_meth
-                .map(|m| format!(" with low methylation ({m:.1}%)"))
-                .unwrap_or_else(|| " (no methylation data)".to_string());
-            format!("Expressed ({tpm_str}){meth_str}")
+                .map(|m| format!(", methylation {m:.1}%"))
+                .unwrap_or_else(|| ", no methylation data".to_string());
+            format!("Expressed ({tpm_str}{meth_str})")
         }
         GeneState::Silenced => {
             let tpm_str = mean_tpm.map(|t| format!("TPM={t:.2}")).unwrap_or_else(|| "TPM=N/A".to_string());
             let meth_str = mean_meth
-                .map(|m| format!(" with hypermethylated promoter ({m:.1}%)"))
+                .map(|m| format!(", methylation {m:.1}%"))
                 .unwrap_or_default();
-            format!("Silent ({tpm_str}){meth_str}")
+            format!("Silent ({tpm_str}{meth_str})")
         }
         GeneState::Poised => {
             let tpm_str = mean_tpm.map(|t| format!("{t:.1}")).unwrap_or_else(|| "N/A".to_string());
@@ -304,15 +285,16 @@ fn build_description(
         }
         GeneState::VariantDriven => {
             let qual_str = max_variant_qual
-                .map(|q| format!("{q:.0}"))
-                .unwrap_or_else(|| ">30".to_string());
+                .filter(|q| *q > 0.0)
+                .map(|q| format!(" (QUAL={q:.0})"))
+                .unwrap_or_default();
             let lfc_str = log2_fold_change
                 .map(|l| format!("{l:.2}"))
                 .unwrap_or_else(|| "N/A".to_string());
             let padj_str = padj
                 .map(|p| format!("{p:.2e}"))
                 .unwrap_or_else(|| "N/A".to_string());
-            format!("Variant (QUAL={qual_str}) co-occurs with log2FC={lfc_str} (padj={padj_str})")
+            format!("Variant{qual_str} co-occurs with log2FC={lfc_str} (padj={padj_str})")
         }
         GeneState::Paradoxical => {
             let meth_str = mean_meth.map(|m| format!("{m:.1}%")).unwrap_or_else(|| "N/A".to_string());
@@ -322,5 +304,30 @@ fn build_description(
         GeneState::Unknown => {
             "State could not be determined from available multi-modal data".to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    #[test]
+    fn states_follow_the_documented_rules() {
+        let g = genomics(&["DRIVEN", "LOST"]);
+        let mut t = transcriptomics(
+            [("DRIVEN", 20.0), ("LOST", 0.2), ("ON", 50.0), ("LOW", 3.0), ("BI", 3.0), ("OFF", 0.1)]
+                .map(|(g, v)| (g.to_string(), v)),
+        );
+        t.diff_expr = Some(vec![de("DRIVEN", 3.0, 1e-4), de("ON", 0.0, 0.9)]);
+        let e = epigenomics([("ON", 10.0), ("LOW", 10.0), ("BI", 85.0), ("OFF", 95.0)].map(|(g, v)| (g.to_string(), v)));
+        let m = Modalities { genomics: Some(&g), transcriptomics: Some(&t), epigenomics: Some(&e) };
+        let states = classify_gene_states(&m, &[], &DeThresholds::default());
+        let of = |n: &str| states.iter().find(|s| s.gene == n).unwrap().state.as_str();
+        assert_eq!(
+            ["DRIVEN", "LOST", "ON", "LOW", "BI", "OFF"].map(of),
+            ["VARIANT_DRIVEN", "SILENCED", "ACTIVE", "POISED", "BIVALENT", "SILENCED"]
+        );
+        assert_eq!(states[0].gene, "DRIVEN");
     }
 }

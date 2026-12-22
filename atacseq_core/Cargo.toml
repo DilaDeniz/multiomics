@@ -10,12 +10,9 @@ biomics_core      = { path = "../biomics_core" }
 anyhow            = { workspace = true }
 serde             = { workspace = true }
 ahash             = { workspace = true, features = ["serde"] }
-memmap2           = { workspace = true }
-memchr            = { workspace = true }
 log               = { workspace = true }
 crossbeam-channel = { workspace = true }
-noodles-bam       = "0.68"
-noodles-sam       = "0.65"
+noodles-bam       = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

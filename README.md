@@ -1,70 +1,73 @@
 # multiomics
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.78%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.91%2B-orange.svg)](https://www.rust-lang.org)
 
-A fast, parallel multi-omics analysis CLI written in Rust. Feed it genomics (VCF), transcriptomics (TSV), epigenomics (BED), proteomics (mzML), single-cell RNA (10x MEX), ATAC-seq, CNV, and long-reads — get back an integrated HTML report, a MultiQC-compatible JSON file, and a live terminal dashboard.
+**[Try it in the browser](https://diladeniz.github.io/multiomics/)**: nothing to install, and your files stay on your device.
+
+A fast, parallel multi-omics analysis CLI written in Rust. Feed it any subset of genomics (VCF), transcriptomics (TSV), epigenomics (BED), proteomics (mzML), single-cell RNA (10x MEX), ATAC-seq, CNV and BAM files, and get back an integrated HTML report, a MultiQC-compatible JSON file, and a live terminal dashboard.
 
 ```
-┌─ multiomics ─────────────────────────────────────────────────────────────────┐
-│  Phase: Genomics Analysis                               Elapsed: 00:01:23    │
-├─────────────────────────────────┬────────────────────────────────────────────┤
-│  GENOMICS      [████████░░] 82% │  LIVE INSIGHTS                             │
-│  58,432 rec/s  ETA: 00:00:12   │  [INFO]  Ti/Tv = 2.14 (normal range)       │
-│                                 │  [CRIT]  KRAS high-impact variants         │
-│  TRANSCRIPTOMICS [░░░░░░░░]  0% │  [WARN]  TMB-H: 14.2 mut/Mb → pembrolizumab│
-│  EPIGENOMICS     [░░░░░░░░]  0% │  [WARN]  MSI-H: mismatch repair deficient  │
-│  INTEGRATION     [░░░░░░░░]  0% │  [WARN]  APOBEC mutagenesis (SBS2/SBS13)   │
+┌ multiomics ──────────────────────────────────────────────────────────────────┐
+│ Reading the input files     00:01:23                                         │
+│┌ Progress ───────────────────────────┐┌ Findings ───────────────────────────┐│
+││█Genomics███████ 82%  58432/s        ││[INFO] Ti/Tv 2.14                    ││
+││ Transcriptomics no input            ││[WARN] TMB-H: 14.2 mut/Mb            ││
+││ Epigenomics     12%  91022/s        ││                                     ││
+││ Integration     0%                  ││                                     ││
+│└─────────────────────────────────────┘└─────────────────────────────────────┘│
+│ q: abort                                                                     │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+**For research use only.** The biomarkers below are computed from the files you supply and are not a diagnostic test.
 
 ---
 
 ## Features
 
-### Multi-omics analysis modules
+### Analysis modules
 
 | Module | Input | What it computes |
 |---|---|---|
-| **Genomics** | VCF | Ti/Tv ratio, variant density per chromosome, AF histogram, high-impact variant genes, unique position count (HyperLogLog) |
-| **Transcriptomics** | TSV (genes × samples) | Expressed gene count, top-100 by TPM, log₂ fold-change DE (when ≥ 2 samples), Welch t-test + BH FDR correction |
-| **Epigenomics** | BED (bisulfite) | Global methylation %, CpG island detection (Gardiner-Garden 1987 criteria), hyper/hypomethylated regions |
-| **Proteomics** | mzML + FASTA | Database search, PSM/peptide/protein counts at user-defined FDR, phosphoproteomics |
-| **Single-cell RNA** | 10x MEX directory | QC metrics, log-normalisation, HVG selection, GPU-accelerated UMAP (wgpu k-selection shader) |
-| **ATAC-seq** | narrowPeak BED6+4 | Peak count, median signal, per-chromosome chromatin accessibility |
-| **CNV** | VCF with CN field | Segment count, fraction genome altered, estimated ploidy |
-| **Gene quantification** | BAM + GTF | Read-level counting, assignment rate, top expressed genes |
-| **FASTQ QC** | FASTQ | Read count, GC%, Q30% |
-| **Integration** | all of the above | PCA, MOFA+ joint factor analysis, cross-modality Pearson correlation, KEGG + GMT pathway enrichment, rule-based insights |
+| **Genomics** | VCF | Ti/Tv ratio, variants per chromosome, allele-fraction histogram, high-impact genes (SnpEff/VEP annotation), unique positions |
+| **Transcriptomics** | TSV (genes × samples) | Expressed genes, sample PCA, differential expression: Welch t-test on log₂ TPM, or a DESeq2-style negative-binomial test with `--raw-counts` |
+| **Epigenomics** | bedGraph, BED6, Bismark `.cov`, bedMethyl | Global and per-chromosome methylation, hyper/hypomethylated regions, CpG islands, Horvath clock |
+| **Proteomics** | mzML + FASTA | Database search, PSM/peptide/protein counts at a chosen FDR, phosphopeptides |
+| **Single-cell RNA** | 10x MEX directory | QC, pooled size factors, variable genes, Leiden clustering, UMAP, marker genes |
+| **ATAC-seq** | narrowPeak | Peak count, signal, open chromatin per chromosome |
+| **CNV** | VCF with copy-number calls | Ploidy, altered genome fraction, strong changes per gene |
+| **Somatic calling** | tumor + normal BAM | SNVs with tumor and normal log-odds scores, written as VCF |
+| **Gene quantification** | BAM + GTF/GFF3 | Exon-level fragment counts per gene (htseq-count "union" rules), stranded or not |
+| **FASTQ QC** | FASTQ | Read count, length, GC %, Q30 % |
+| **Integration** | any two or more | Spearman correlation across genes, joint factors (MOFA-like), pathway enrichment, GSEA, gene states, conflicting signals |
 
-### Cancer genomics — clinical biomarkers
+### Cancer genomics
 
-| Analysis | What it does | Clinical relevance |
-|---|---|---|
-| **Tumor Mutational Burden (TMB)** | total_variants / genome_Mb; auto-detects WGS (2800 Mb) or WES (35 Mb) | FDA-approved pembrolizumab biomarker (TMB-H ≥10 mut/Mb; Chalmers 2017) |
-| **Microsatellite Instability (MSI)** | Homopolymer indel fraction + short-indel fraction composite score | FDA-approved pembrolizumab biomarker (MSI-H; Bonneville 2017) |
-| **COSMIC Mutational Signatures** | 6-channel SBS spectrum (C>A/G/T, T>A/C/G); detects SBS1/2/4/6/7/13/17/18 | Identifies etiology: APOBEC, tobacco, MMR-D, UV, aging (Alexandrov 2020) |
-| **Immune Evasion Score** | Expression of CD274 (PD-L1), CTLA4, LAG3, HAVCR2 (TIM-3), TIGIT, PDCD1 + B2M antigen presentation | Identifies checkpoint inhibition and antigen loss (Chen & Mellman 2017) |
-| **Polygenic Risk Score (PRS)** | 37 GWAS variants (p<5×10⁻⁸) across 6 cancers; Z-scored vs. population baseline | Germline cancer risk for CRC, breast, lung, prostate, melanoma, ovarian cancer |
-| **Tumor Purity** | VAF mode × 2 (diploid model) + methylation depletion cross-validation; consensus estimate | Estimates tumor cell fraction (Carter 2012 / ABSOLUTE-inspired) |
-| **Kataegis** | ≥6 consecutive mutations with geometric mean inter-mutation distance < 1000 bp | Hypermutation foci, APOBEC/AID mutagenesis (Alexandrov 2013) |
-| **Homologous Recombination Deficiency (HRD)** | Indel size spectrum (del 1bp / 2–5bp / 6–50bp / ins >3bp); optional microhomology scoring with `--reference` | HRD-HIGH indels suggest BRCA1/2 deficiency, PARP inhibitor sensitivity (Watkins 2020) |
-| **Loss of Heterozygosity (LOH)** | Median \|AF − 0.5\| per chromosome in heterozygous variants | Detects chromosomal arm LOH (≥10 het variants, median deviation >0.15) |
+These assume **somatic** calls. A germline VCF is recognised by its variant count and reported as indeterminate.
 
-### Epigenomics extras
+| Analysis | What it does |
+|---|---|
+| **Tumor mutational burden** | Variants per Mb; territory detected (WGS 2800 Mb, WES 35 Mb) or set with `--tmb-genome-mb`. TMB-H from 10 per Mb |
+| **Microsatellite instability** | With `--reference`: indels in simple repeats per Mb (MSIseq rule). Without: a heuristic on homopolymer indels |
+| **Mutational signatures** | With `--reference`: 96-channel spectrum fitted to COSMIC v3.3 by non-negative least squares. Without: the six substitution types only |
+| **HRD** | Indel size spectrum, plus microhomology at deletions with `--reference` |
+| **Kataegis** | At least 6 consecutive mutations with a geometric mean distance below 1000 bp |
+| **Loss of heterozygosity** | Median deviation of the allele fraction from 0.5 per chromosome |
+| **Tumor purity** | From the allele-fraction mode, cross-checked with methylation |
+| **Polygenic scores** | Any scoring file of the [PGS Catalog](https://www.pgscatalog.org) with `--prs-scores`; genome build and alleles are checked |
+| **Immune evasion** | Heuristic on checkpoint-gene and B2M expression; not clinically validated |
 
-| Analysis | What it does | Reference |
-|---|---|---|
-| **Horvath Epigenetic Clock** | 353-CpG DNAm age estimate using anti_trafo transform; confidence: HIGH/MODERATE/LOW | Horvath 2013 (Genome Biology) |
+### Integration
 
-### Integration extras
+| Analysis | What it does |
+|---|---|
+| **Pathway enrichment** | Fisher's exact test with a measured-gene background, against short built-in pathway lists and your own `--gmt` file |
+| **GSEA** | Pre-ranked on the differential expression, with multilevel sampling for small p-values |
+| **Joint factors** | Shared variation of the modalities, with genes as observations |
+| **Gene states** | Active, silenced, poised, bivalent, variant-driven or paradoxical, from expression, methylation and variants |
 
-| Analysis | What it does | Reference |
-|---|---|---|
-| **Multi-modal paradox detection** | Identifies genes active in one modality but silenced in another | Roadmap Epigenomics 2015 |
-| **Gene regulatory state classification** | Labels each gene as Active/Silenced/Poised/Bivalent/VariantDriven/Paradoxical/Unknown | Roadmap Epigenomics 2015 |
-| **MOFA+ joint factor analysis** | Multi-omics factor analysis across all modalities; extracts latent shared variance | Argelaguet 2018 (Molecular Systems Biology) |
-| **GSEA pre-ranked** | Gene set enrichment on DE log₂FC ranking | Subramanian 2005 |
+The built-in pathway lists hold core genes only. For complete gene sets, download a GMT file, for example from [MSigDB](https://www.gsea-msigdb.org).
 
 ---
 
@@ -72,7 +75,7 @@ A fast, parallel multi-omics analysis CLI written in Rust. Feed it genomics (VCF
 
 ### Requirements
 
-- Rust 1.78 or newer — install via [rustup.rs](https://rustup.rs)
+- Rust 1.91 or newer — install via [rustup.rs](https://rustup.rs)
 - A C linker (usually already present; on Windows install [Build Tools for Visual Studio](https://visualstudio.microsoft.com/visual-cpp-build-tools/))
 
 ### Build (CPU only — works everywhere)
@@ -112,7 +115,7 @@ cargo install --path cli --features gpu     # with GPU
 ## Quick start
 
 ```bash
-# Genomics + transcriptomics + epigenomics — HTML report + JSON
+# Any subset of the inputs works
 multiomics \
   --genomics sample.vcf \
   --transcriptomics expression.tsv \
@@ -136,7 +139,19 @@ multiomics \
   --tmb-genome-mb 35 \
   --output ./cancer_results
 
-# Single-cell RNA with GPU UMAP
+# Somatic calls from a tumor/normal pair
+multiomics \
+  --tumor-bam tumor.bam \
+  --normal-bam normal.bam \
+  --output ./somatic
+
+# Polygenic score (scoring file from the PGS Catalog, same genome build as the VCF)
+multiomics \
+  --genomics germline.vcf.gz \
+  --prs-scores PGS000001_hmPOS_GRCh38.txt.gz \
+  --output ./prs
+
+# Single-cell RNA
 multiomics \
   --scrna /path/to/10x_mex_dir \
   --output ./sc_results
@@ -179,30 +194,24 @@ multiomics \
   --output ./tumor_report
 ```
 
-The HTML report will include:
-
-- **FDA biomarker cards** — TMB and MSI with eligibility assessment for pembrolizumab
-- **COSMIC mutational signatures** — dominant SBS signatures with etiology
-- **Immune evasion score** — checkpoint gene panel (CD274/PD-L1, CTLA4, LAG3, TIM-3, TIGIT, B2M)
-- **Polygenic risk scores** — germline risk across 6 cancer types from GWAS catalog
-- **Tumor purity** — VAF + methylation cross-validated estimate
-- **Kataegis loci** — hypermutation foci consistent with APOBEC/AID activity
-- **HRD score** — indel spectrum suggestive of BRCA1/2 deficiency
-- **LOH map** — per-chromosome allele imbalance
+With `--reference`, the variants are checked against the FASTA first; if they do not match, the reference-guided analyses are skipped and the run says so. A VCF with several samples uses the tumor column (`##tumor_sample` or a name containing "tumor"); choose another with `--sample`.
 
 ---
 
 ## Input formats
 
+All text inputs may be gzip- or bgzip-compressed.
+
 | Flag | Format |
 |---|---|
-| `--genomics` | VCF 4.x (gzipped or plain). QUAL, INFO/AF, and gene name from INFO/ANN are used when present. |
-| `--transcriptomics` | Tab-separated matrix: first row = sample names, first column = gene ID, values = TPM (or raw counts with `--raw-counts`). |
-| `--epigenomics` | BED with columns: chrom, start, end, name, score, strand, methylation% (ENCODE bisulfite). A simpler 4-column BED (chrom, start, end, methylation%) is also accepted. |
-| `--reference` | Reference FASTA (GRCh38 recommended). Enables reference-guided HRD microhomology scoring. |
-| `--atac` | ENCODE narrowPeak (BED6+4). Requires `--features atac`. |
-| `--cnv` | VCF with `CN=<int>` in INFO. Requires `--features cnv`. |
-| `--scrna` | 10x Genomics MEX directory: `matrix.mtx.gz`, `barcodes.tsv.gz`, `features.tsv.gz`. |
+| `--genomics` | VCF 4.x. Records with a failing FILTER are left out unless `--include-filtered` is given; gVCF reference blocks and homozygous-reference genotypes are never counted. Genes and impact come from `ANN` (SnpEff) or `CSQ` (VEP). |
+| `--transcriptomics` | Tab-separated matrix: first row = sample names, first column = gene symbol, values = TPM (or raw counts with `--raw-counts`). Log-transformed matrices are rejected. |
+| `--epigenomics` | bedGraph (percent or fraction), BED5/BED6 with a 0–1000 score, Bismark `.cov`, or ENCODE bedMethyl / `modkit pileup`. The layout is detected. For gene-level integration, put gene symbols in the BED name column. |
+| `--reference` | FASTA of the assembly the variants were called on. |
+| `--prs-scores` | PGS Catalog scoring file, preferably the harmonised one. May be repeated. |
+| `--atac` | ENCODE narrowPeak (BED6+4). |
+| `--cnv` | VCF with `CN`, `LOG2` or `SVTYPE`. |
+| `--scrna` | 10x Genomics MEX directory: `matrix.mtx`, `barcodes.tsv` and `features.tsv` (or `genes.tsv`). |
 | `--proteomics` | One or more mzML files. |
 | `--proteomics-dir` | Directory of `*.mzML` files — scanned automatically. |
 | `--fasta` | Protein FASTA for proteomics search. |
@@ -220,7 +229,15 @@ All files are written to `--output` (default: `./multiomics_out`).
 | File | Description |
 |---|---|
 | `report.html` | Self-contained HTML report — inline SVG charts, no external dependencies, opens in any browser. |
-| `multiqc_multiomics.json` | MultiQC-compatible JSON with all summary statistics, biomarker results, and integration outputs. |
+| `multiqc_multiomics.json` | All results as JSON. The [MultiQC plugin](multiqc_multiomics) in this repository reads it. Analyses that did not run are absent. |
+| `differential_expression.tsv` | Fold change and p-values of all tested genes. |
+| `somatic.vcf` | Somatic calls and filtered candidates from `--tumor-bam`. |
+| `gene_counts.tsv` | Fragments per gene from `--bam`. |
+| `single_cells.tsv` | Cluster and UMAP coordinates of each cell from `--scrna`. |
+| `psms.tsv` | Peptide-spectrum matches from `--proteomics`. |
+| `multiomics.log` | Log of the run, when the terminal dashboard is shown. |
+
+If an analysis fails, the others still run and the report is written; the failure is shown in the report and the exit status is 1.
 
 ---
 
@@ -231,15 +248,21 @@ All files are written to `--output` (default: `./multiomics_out`).
 | Flag | Description |
 |---|---|
 | `--genomics FILE` | VCF for variant analysis |
+| `--sample NAME` | VCF sample column (default: the tumor sample, else the first) |
+| `--include-filtered` | Also use variants that fail FILTER |
+| `--prs-scores FILE` | PGS Catalog scoring file; may be repeated |
 | `--transcriptomics FILE` | Expression matrix TSV |
-| `--epigenomics FILE` | Bisulfite BED for methylation |
-| `--reference FILE` | Reference FASTA (enables reference-guided HRD microhomology) |
+| `--epigenomics FILE` | Methylation file |
+| `--chronological-age YEARS` | Compared with the epigenetic age |
+| `--reference FILE` | Reference FASTA: 96-channel signatures, MSI, HRD microhomology |
 | `--atac FILE` | ATAC-seq narrowPeak |
 | `--cnv FILE` | VCF with CN field |
 | `--fastq FILE` | FASTQ for QC |
 | `--scrna DIR` | 10x MEX directory for single-cell analysis |
 | `--bam FILE` | BAM for gene quantification |
 | `--gtf FILE` | GTF/GFF3 annotation |
+| `--strandedness KIND` | Library type for `--bam`: `unstranded` (default), `forward` or `reverse` |
+| `--gmt FILE` | Gene sets for enrichment and GSEA, besides the built-in ones |
 
 ### Proteomics
 
@@ -265,11 +288,21 @@ All files are written to `--output` (default: `./multiomics_out`).
 |---|---|---|
 | `--tmb-genome-mb N` | auto | Effective genome size in Mb for TMB. Auto-detected: WGS ≈ 2800, WES ≈ 35. |
 
-### Comparison mode (tumor vs. normal / treatment vs. control)
+### Differential expression
 
 | Flag | Description |
 |---|---|
-| `--compare-genomics FILE` | Control VCF (enables comparison mode) |
+| `--raw-counts` | The matrix holds raw counts: DESeq2-style test |
+| `--control-samples A,B` | Control columns (default: first half) |
+| `--case-samples C,D` | Case columns (default: second half) |
+
+### Comparison mode (tumor vs. normal / treatment vs. control)
+
+Each needs the matching primary input.
+
+| Flag | Description |
+|---|---|
+| `--compare-genomics FILE` | Control VCF |
 | `--compare-transcriptomics FILE` | Control expression TSV |
 | `--compare-epigenomics FILE` | Control methylation BED |
 | `--compare-atac FILE` | Control ATAC narrowPeak |
@@ -278,6 +311,7 @@ All files are written to `--output` (default: `./multiomics_out`).
 
 | Flag | Default | Description |
 |---|---|---|
+| `--leiden-resolution N` | `1.0` | Higher values give more clusters |
 | `--umap-neighbors N` | `15` | Number of UMAP neighbours |
 | `--no-umap` | off | Skip UMAP embedding (clustering still runs) |
 
@@ -288,9 +322,9 @@ All files are written to `--output` (default: `./multiomics_out`).
 | `--output DIR` | `./multiomics_out` | Output directory (created if absent) |
 | `--threads N` | all cores | Worker thread count |
 | `--json` | off | JSON output only — no TUI, no HTML |
-| `--no-ml` | off | Skip PCA and cross-modality correlation |
+| `--no-tui` | off | Plain log output (automatic without a terminal) |
+| `--no-ml` | off | Skip cross-modality correlation and joint factors |
 | `--no-gpu` | off | Disable GPU acceleration; use CPU for UMAP |
-| `--raw-counts` | off | Treat `--transcriptomics` as raw counts and apply DESeq2 normalisation |
 
 ### Skip flags — disable individual modules
 
@@ -332,13 +366,13 @@ multiomics \
   --fasta proteome.fasta \
   --skip-proteomics
 
-# Single-cell without UMAP (faster QC + normalisation only)
+# Single-cell without UMAP (clustering still runs)
 multiomics --scrna mex/ --no-umap
 
 # Force CPU UMAP even when GPU is available
 multiomics --scrna mex/ --no-gpu
 
-# Skip ML integration layer (no PCA, no correlation matrix)
+# Skip cross-modality correlation and joint factors
 multiomics \
   --genomics sample.vcf \
   --transcriptomics rna.tsv \
@@ -391,7 +425,7 @@ When compiled with `--features gpu`, UMAP uses a WebGPU compute shader for the k
 
 **Platforms**: Vulkan (Linux, Windows), Metal (macOS / Apple Silicon), DX12 (Windows). No CUDA dependency.
 
-**Benchmark on RTX 4050 (6 GB VRAM)**:
+**Benchmark on RTX 4050 (6 GB VRAM), version 0.1.0**:
 
 | Cells | CPU | GPU (k-selection) |
 |---|---|---|
@@ -409,7 +443,7 @@ When compiled with `--features gpu`, UMAP uses a WebGPU compute shader for the k
 |---|---|
 | _(none / default)_ | Genomics, transcriptomics, epigenomics, ATAC-seq, CNV |
 | `gpu` | GPU-accelerated UMAP (wgpu / Vulkan / Metal / DX12) |
-| `longread` | Long-read (PacBio / Nanopore) epigenomics parsing |
+| `longread` | Library function that reads methylation tags of PacBio / Nanopore BAM files; the command-line tool takes `modkit pileup` output instead |
 | `full` | ATAC + CNV + longread |
 | `full,gpu` | Everything |
 
@@ -419,18 +453,33 @@ When compiled with `--features gpu`, UMAP uses a WebGPU compute shader for the k
 
 | Feature | Reference |
 |---|---|
-| TMB | Chalmers et al. 2017 (Genome Medicine); FDA pembrolizumab approval 2020 |
-| MSI | Bonneville et al. 2017 (JCO Precision Oncology); Cortes-Ciriano et al. 2017 (Nature Comms); FDA approval 2017 |
-| COSMIC mutational signatures | Alexandrov et al. 2020 (Nature); COSMIC v3.3 |
-| Immune evasion score | Chen & Mellman 2017 (Nature); Ribas & Wolchok 2018 (Science) |
-| PRS | NHGRI-EBI GWAS Catalog; variants with p < 5×10⁻⁸ |
+| Differential expression | Love et al. 2014 (Genome Biology); Welch 1947 |
+| GSEA | Subramanian et al. 2005 (PNAS); Korotkevich et al. 2021 (fgsea, bioRxiv) |
+| Joint factors | Argelaguet et al. 2018, 2020 (MOFA, MOFA+) |
+| Horvath clock | Horvath 2013 (Genome Biology 14:R115); coefficients from its Additional file 3 |
+| CpG islands | Gardiner-Garden & Frommer 1987 |
+| Mutational signatures | Alexandrov et al. 2020 (Nature); COSMIC v3.3 |
+| TMB | Chalmers et al. 2017 (Genome Medicine) |
+| MSI | Huang et al. 2015 (MSIseq, Scientific Reports) |
 | Kataegis | Alexandrov et al. 2013 (Nature) |
-| HRD indel score | Watkins et al. 2020 (Nature Genetics); Chan et al. 2015 (Nature Genetics) |
-| Tumor purity | Carter et al. 2012 (Nature Biotechnology); ABSOLUTE |
-| Horvath epigenetic clock | Horvath 2013 (Genome Biology); 353 CpG sites, hg19 |
-| MOFA+ | Argelaguet et al. 2018 (Molecular Systems Biology) |
-| GSEA | Subramanian et al. 2005 (PNAS) |
-| CpG islands | Gardiner-Garden & Frommer 1987 (Journal of Molecular Biology) |
+| Somatic calling | Cibulskis et al. 2013 (MuTect, Nature Biotechnology) |
+| Polygenic scores | Lambert et al. 2021 (PGS Catalog, Nature Genetics) |
+| Single-cell size factors | Lun et al. 2016 (scran, Genome Biology) |
+| Leiden clustering | Traag et al. 2019 (Scientific Reports) |
+| UMAP | McInnes et al. 2018 (arXiv:1802.03426) |
+| Read counting | Anders et al. 2015 (HTSeq, Bioinformatics) |
+
+---
+
+## Python, browser and workflows
+
+| Directory | What it is |
+|---|---|
+| [`multiomics_py`](multiomics_py) | Python package: `pip install maturin && cd multiomics_py && maturin develop --release` |
+| [`wasm`](wasm) | The browser version, built from the same source |
+| [`multiqc_multiomics`](multiqc_multiomics) | MultiQC plugin: `pip install ./multiqc_multiomics` |
+| [`workflows`](workflows) | Nextflow and Snakemake workflows |
+| [`galaxy`](galaxy) | Galaxy tool wrapper |
 
 ---
 

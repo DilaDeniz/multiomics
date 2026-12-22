@@ -93,8 +93,8 @@ fn line(out: &mut String, x1: f64, y1: f64, x2: f64, y2: f64, class: &str) {
 }
 
 /// Vertical bars, for categories with a natural order. `max` fixes the axis.
-pub fn columns(name: &str, data: &[(String, f64)], color: usize, unit: &str, max: Option<f64>) -> String {
-    let (width, height, bottom) = (900.0, 260.0, 34.0);
+pub fn columns(name: &str, data: &[(String, f64)], unit: &str, max: Option<f64>) -> String {
+    let (width, height, bottom) = (900.0, 230.0, 34.0);
     let (pw, ph) = (width - LEFT - RIGHT, height - TOP - bottom);
     let top = max.unwrap_or_else(|| data.iter().map(|d| d.1).filter(|v| v.is_finite()).fold(0.0, f64::max));
     let top = if top > 0.0 { top } else { 1.0 };
@@ -105,7 +105,7 @@ pub fn columns(name: &str, data: &[(String, f64)], color: usize, unit: &str, max
         text(&mut out, LEFT - 8.0, y + 4.0, "end", &format!("{}{unit}", compact(t)));
     }
     let slot = pw / data.len().max(1) as f64;
-    let w = (slot - 2.0).clamp(1.0, 24.0);
+    let w = (slot * 0.72).clamp(1.0, 48.0);
     // Skip labels that would collide.
     let longest = data.iter().map(|d| d.0.chars().count()).max().unwrap_or(0).min(14);
     let every = ((longest as f64 * 6.5 + 4.0) / slot).ceil().max(1.0) as usize;
@@ -113,19 +113,12 @@ pub fn columns(name: &str, data: &[(String, f64)], color: usize, unit: &str, max
         let x = LEFT + slot * (i as f64 + 0.5);
         if v.is_finite() && *v > 0.0 {
             let h = (v / top).min(1.0) * ph;
-            let r = 4f64.min(h).min(w / 2.0);
             let _ = write!(
                 out,
-                "<path d=\"M{:.1} {:.1}v{:.1}q0 {:.1} {r:.1} {:.1}h{:.1}q{r:.1} 0 {r:.1} {r:.1}v{:.1}z\" \
-                 fill=\"{}\"><title>{}: {}{unit}</title></path>",
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"var(--bar)\">\
+                 <title>{}: {}{unit}</title></rect>",
                 x - w / 2.0,
-                TOP + ph,
-                -(h - r),
-                -r,
-                -r,
-                w - 2.0 * r,
-                h - r,
-                series(color),
+                TOP + ph - h,
                 esc(label),
                 compact(*v)
             );
@@ -139,7 +132,7 @@ pub fn columns(name: &str, data: &[(String, f64)], color: usize, unit: &str, max
 }
 
 /// Horizontal bars, for ranked names.
-pub fn ranked(name: &str, data: &[(String, f64)], color: usize, unit: &str) -> String {
+pub fn ranked(name: &str, data: &[(String, f64)], unit: &str) -> String {
     const ROW: f64 = 22.0;
     let (width, labels, values) = (900.0, 180.0, 70.0);
     let height = ROW * data.len() as f64 + 8.0;
@@ -152,10 +145,9 @@ pub fn ranked(name: &str, data: &[(String, f64)], color: usize, unit: &str) -> S
         text(&mut out, labels - 8.0, y + 14.0, "end", &truncate(label, 24));
         let _ = write!(
             out,
-            "<rect x=\"{labels}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"14\" rx=\"3\" fill=\"{}\">\
+            "<rect x=\"{labels}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"14\" fill=\"var(--bar)\">\
              <title>{}: {}{unit}</title></rect>",
             y + 3.0,
-            series(color),
             esc(label),
             compact(*v)
         );
@@ -283,7 +275,7 @@ pub fn heatmap(name: &str, matrix: &[Vec<Option<f64>>], labels: &[&str]) -> Stri
             let strong = if v.is_some_and(|v| v.abs() > 0.5) { "onfill" } else { "oncell" };
             let _ = write!(
                 out,
-                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{}\" height=\"54\" rx=\"3\" style=\"fill:{fill}\">\
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{}\" height=\"54\" style=\"fill:{fill}\">\
                  <title>{row_label} × {col_label}: {shown}</title></rect>\
                  <text class=\"{strong}\" x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{shown}</text>",
                 CELL - 2.0,
@@ -359,7 +351,7 @@ mod tests {
     #[test]
     fn labels_are_cut_at_characters_and_escaped() {
         assert_eq!(truncate("ğüşiöçığ", 4), "ğüş…");
-        let svg = ranked("x", &[("<b>".into(), 1.0)], 0, "");
+        let svg = ranked("x", &[("<b>".into(), 1.0)], "");
         assert!(svg.contains("&lt;b&gt;") && !svg.contains("<b>"));
     }
 
@@ -368,8 +360,8 @@ mod tests {
         let odd = [("a".to_string(), f64::NAN), ("b".to_string(), f64::INFINITY), ("c".to_string(), -1.0)];
         let point = |x| Point { x, y: 1.0, series: 0, title: String::new() };
         let all = [
-            columns("t", &odd, 0, "", None),
-            columns("t", &[], 0, "", None),
+            columns("t", &odd, "", None),
+            columns("t", &[], "", None),
             scatter(&Scatter::default(), &[]),
             scatter(&Scatter::default(), &[point(1.0), point(f64::NAN)]),
             heatmap("t", &[vec![Some(f64::NAN), None], vec![Some(3.0)]], &["a", "b"]),

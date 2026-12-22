@@ -1,693 +1,391 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Multiomics — Browser Analysis</title>
-  <style>
-    :root {
-      --bg:        #0d1117;
-      --surface:   #161b22;
-      --border:    #30363d;
-      --text:      #c9d1d9;
-      --muted:     #8b949e;
-      --accent:    #58a6ff;
-      --accent-dim:#1f6feb;
-      --green:     #3fb950;
-      --yellow:    #d29922;
-      --red:       #f85149;
-      --purple:    #bc8cff;
-      --font:      -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      --mono:      "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-      --radius:    8px;
-    }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>multiomics</title>
+<meta name="description" content="Analyse variant, expression and methylation files in the browser. Files are not uploaded.">
+<style>
+:root {
+  color-scheme: light;
+  --page: #ffffff; --ink: #16191d; --dim: #5a626b; --line: #dfe2e5; --field: #868e96;
+  --accent: #0b5d63; --on-accent: #ffffff; --bar: #0b5d63; --meth: #c4601d; --drop: #eef5f5;
+  --good: #1b7f3b; --warn: #b26a00; --crit: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #141618; --ink: #e8eaec; --dim: #9ba3ab; --line: #2d3135; --field: #6d757d;
+    --accent: #62b8b6; --on-accent: #0f1a1a; --bar: #4aa19f; --meth: #e08a4c; --drop: #1a2525;
+    --good: #58b877; --warn: #dba13f; --crit: #f0857d;
+  }
+}
+* { box-sizing: border-box; margin: 0; min-width: 0; }
+body { background: var(--page); color: var(--ink); font: 15px/1.5 "Helvetica Neue", Helvetica, "Segoe UI", Arial, sans-serif; }
+[hidden] { display: none !important; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 32px; }
+.dim, dt { color: var(--dim); }
 
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+.top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 24px; padding-block: 18px; }
+.top b { font-size: 17px; }
+.top span { margin-left: 8px; font-size: 13px; }
+h1 { font-size: 34px; line-height: 1.12; font-weight: 600; letter-spacing: -.015em; max-width: 21ch; margin: 44px 0 12px; text-wrap: balance; }
+.lead { max-width: 62ch; color: var(--dim); font-size: 16px; margin-bottom: 32px; }
 
-    html { scroll-behavior: smooth; }
+.files { border-top: 2px solid var(--ink); }
+.file { display: grid; grid-template-columns: 150px minmax(0, 1fr) minmax(0, 260px) auto; gap: 4px 24px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.file b { font-weight: 600; }
+.file .dim { font-size: 14px; }
+.file output { text-align: right; overflow-wrap: anywhere; font-size: 14px; }
+.file .acts { display: flex; gap: 8px; justify-content: flex-end; }
+.dragging .files { background: var(--drop); }
+.pick input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.pick:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn, .pick, select { display: inline-flex; align-items: center; min-height: 38px; padding: 0 14px; font: inherit; font-size: 14px; color: var(--ink); background: var(--page); border: 1px solid var(--field); border-radius: 3px; cursor: pointer; }
+.btn:hover, .pick:hover { border-color: var(--ink); }
+.btn.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; padding: 0 22px; }
+.btn:disabled { opacity: .45; cursor: default; }
+.run { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0 40px; }
+.run label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 14px; }
+#error { color: var(--crit); padding-bottom: 32px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--font);
-      font-size: 14px;
-      line-height: 1.6;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-    }
+.row { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 12px 40px; padding: 28px 0 36px; border-top: 1px solid var(--ink); }
+h2 { font-size: 18px; line-height: 1.3; font-weight: 600; }
+h3 { font-size: 15px; font-weight: 600; margin: 28px 0 6px; }
+.row p.dim { font-size: 14px; max-width: 72ch; margin: 6px 0; }
+.stats div { display: grid; grid-template-columns: minmax(0, 230px) auto minmax(0, 1fr); gap: 16px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.stats div:first-child { padding-top: 0; }
+.stats dd { font-variant-numeric: tabular-nums; }
+.stats dd:nth-of-type(1) { min-width: 96px; font-weight: 600; text-align: right; }
+.finding { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.finding:first-child { padding-top: 0; }
+.finding b { font-weight: 600; }
+.finding b::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 7px; background: var(--field); }
+.Warning b::before { background: var(--warn); }
+.Critical b::before { background: var(--crit); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 20px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; border-bottom-color: var(--ink); white-space: nowrap; }
+.n { text-align: right; white-space: nowrap; }
+th:last-child, td:last-child { padding-right: 0; }
+svg { display: block; width: 100%; height: auto; }
+svg text { fill: var(--dim); font-size: 12px; }
+svg .name { fill: var(--ink); font-size: 13px; font-weight: 600; }
+.bar { display: grid; grid-template-columns: 44px minmax(0, 1fr) 52px; gap: 12px; align-items: center; font-size: 14px; font-variant-numeric: tabular-nums; }
+.bar i { display: block; height: 12px; background: var(--bar); }
+.bar span:last-child { text-align: right; }
+pre { overflow-x: auto; font: 13px/1.6 ui-monospace, Menlo, Consolas, monospace; margin-top: 10px; }
+footer { border-top: 1px solid var(--line); padding-block: 20px 40px; font-size: 13px; color: var(--dim); }
 
-    /* ── Header ──────────────────────────────────────────────────────────────── */
-    header {
-      border-bottom: 1px solid var(--border);
-      padding: 20px 32px;
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      background: var(--surface);
-    }
-    header .logo { font-size: 28px; }
-    header .title-group h1 {
-      font-size: 20px;
-      font-weight: 600;
-      color: #e6edf3;
-    }
-    header .title-group p {
-      font-size: 13px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
-    header nav {
-      margin-left: auto;
-      display: flex;
-      gap: 12px;
-      align-items: center;
-    }
-    header nav a {
-      color: var(--muted);
-      text-decoration: none;
-      font-size: 13px;
-      transition: color .15s;
-    }
-    header nav a:hover { color: var(--accent); }
-    header nav .version-badge {
-      background: var(--border);
-      color: var(--muted);
-      font-size: 11px;
-      font-family: var(--mono);
-      padding: 2px 8px;
-      border-radius: 20px;
-    }
-
-    /* ── Layout ──────────────────────────────────────────────────────────────── */
-    main {
-      flex: 1;
-      max-width: 960px;
-      width: 100%;
-      margin: 32px auto;
-      padding: 0 24px;
-    }
-
-    /* ── Section titles ──────────────────────────────────────────────────────── */
-    .section-title {
-      font-size: 16px;
-      font-weight: 600;
-      color: #e6edf3;
-      margin-bottom: 16px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .section-title::after {
-      content: "";
-      flex: 1;
-      height: 1px;
-      background: var(--border);
-    }
-
-    /* ── Upload card ─────────────────────────────────────────────────────────── */
-    .upload-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 24px;
-      margin-bottom: 24px;
-    }
-    .inputs {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 16px;
-      margin-bottom: 20px;
-    }
-    .file-field {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .file-field .label-text {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: .5px;
-    }
-    .file-field .req { color: var(--red); }
-    .file-field .opt { color: var(--muted); font-weight: 400; }
-    .file-input-wrapper {
-      position: relative;
-      border: 1px dashed var(--border);
-      border-radius: 6px;
-      padding: 12px 14px;
-      cursor: pointer;
-      transition: border-color .15s, background .15s;
-      background: var(--bg);
-    }
-    .file-input-wrapper:hover,
-    .file-input-wrapper.has-file {
-      border-color: var(--accent-dim);
-      background: rgba(31, 111, 235, .06);
-    }
-    .file-input-wrapper input[type="file"] {
-      position: absolute;
-      inset: 0;
-      opacity: 0;
-      cursor: pointer;
-      width: 100%;
-      height: 100%;
-    }
-    .file-name {
-      font-size: 13px;
-      color: var(--muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      pointer-events: none;
-    }
-    .file-input-wrapper.has-file .file-name { color: var(--accent); }
-
-    .analyze-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      background: var(--accent-dim);
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      padding: 10px 22px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background .15s, opacity .15s;
-    }
-    .analyze-btn:hover:not(:disabled) { background: var(--accent); }
-    .analyze-btn:disabled {
-      opacity: .45;
-      cursor: not-allowed;
-    }
-    .analyze-btn .icon { font-size: 16px; }
-
-    /* ── Loading ─────────────────────────────────────────────────────────────── */
-    #loading {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 14px;
-      padding: 48px 0;
-    }
-    .spinner {
-      width: 36px;
-      height: 36px;
-      border: 3px solid var(--border);
-      border-top-color: var(--accent);
-      border-radius: 50%;
-      animation: spin .75s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    #loading p { color: var(--muted); font-size: 14px; }
-
-    /* ── Error ───────────────────────────────────────────────────────────────── */
-    #error {
-      background: rgba(248, 81, 73, .08);
-      border: 1px solid rgba(248, 81, 73, .4);
-      border-radius: var(--radius);
-      padding: 16px 20px;
-      color: var(--red);
-      font-family: var(--mono);
-      font-size: 13px;
-      margin-bottom: 24px;
-      white-space: pre-wrap;
-      word-break: break-all;
-    }
-
-    /* ── Result cards grid ───────────────────────────────────────────────────── */
-    .cards-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-      gap: 16px;
-      margin-bottom: 24px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px 20px;
-    }
-    .card-title {
-      font-size: 11px;
-      font-weight: 700;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: .6px;
-      margin-bottom: 10px;
-    }
-    .card-value {
-      font-size: 28px;
-      font-weight: 700;
-      color: #e6edf3;
-      line-height: 1.1;
-    }
-    .card-sub {
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: 4px;
-    }
-
-    /* ── Badges ──────────────────────────────────────────────────────────────── */
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      padding: 2px 10px;
-      border-radius: 20px;
-      font-size: 12px;
-      font-weight: 600;
-      margin-top: 8px;
-    }
-    .badge-red    { background: rgba(248,81,73,.15);   color: var(--red);    border: 1px solid rgba(248,81,73,.3);   }
-    .badge-yellow { background: rgba(210,153,34,.15);  color: var(--yellow); border: 1px solid rgba(210,153,34,.3);  }
-    .badge-green  { background: rgba(63,185,80,.15);   color: var(--green);  border: 1px solid rgba(63,185,80,.3);   }
-    .badge-blue   { background: rgba(88,166,255,.12);  color: var(--accent); border: 1px solid rgba(88,166,255,.25); }
-    .badge-purple { background: rgba(188,140,255,.12); color: var(--purple); border: 1px solid rgba(188,140,255,.25);}
-
-    /* ── Wide cards ──────────────────────────────────────────────────────────── */
-    .card-wide {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 18px 20px;
-      margin-bottom: 16px;
-    }
-
-    /* ── Signatures list ─────────────────────────────────────────────────────── */
-    .sig-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      margin-top: 8px;
-    }
-    .sig-item {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-    .sig-name {
-      font-family: var(--mono);
-      font-size: 12px;
-      color: var(--accent);
-      min-width: 80px;
-    }
-    .sig-bar-bg {
-      flex: 1;
-      height: 8px;
-      background: var(--border);
-      border-radius: 4px;
-      overflow: hidden;
-    }
-    .sig-bar {
-      height: 100%;
-      background: linear-gradient(90deg, var(--accent-dim), var(--accent));
-      border-radius: 4px;
-      transition: width .4s ease;
-    }
-    .sig-pct {
-      font-size: 12px;
-      color: var(--muted);
-      min-width: 38px;
-      text-align: right;
-    }
-
-    /* ── PRS table ───────────────────────────────────────────────────────────── */
-    .data-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 13px;
-      margin-top: 8px;
-    }
-    .data-table th {
-      text-align: left;
-      font-size: 11px;
-      font-weight: 700;
-      color: var(--muted);
-      text-transform: uppercase;
-      letter-spacing: .5px;
-      padding: 6px 10px;
-      border-bottom: 1px solid var(--border);
-    }
-    .data-table td {
-      padding: 7px 10px;
-      border-bottom: 1px solid rgba(48,54,61,.5);
-      color: var(--text);
-    }
-    .data-table tr:last-child td { border-bottom: none; }
-
-    /* ── Immune score gauge ──────────────────────────────────────────────────── */
-    .gauge-row {
-      display: flex;
-      align-items: center;
-      gap: 14px;
-      margin-top: 8px;
-    }
-    .gauge-track {
-      flex: 1;
-      height: 12px;
-      background: var(--border);
-      border-radius: 6px;
-      overflow: hidden;
-    }
-    .gauge-fill {
-      height: 100%;
-      border-radius: 6px;
-      transition: width .4s ease;
-    }
-    .gauge-val {
-      font-size: 18px;
-      font-weight: 700;
-      color: #e6edf3;
-      min-width: 42px;
-      text-align: right;
-    }
-
-    /* ── Raw JSON details ────────────────────────────────────────────────────── */
-    details.raw-json {
-      margin-top: 24px;
-    }
-    details.raw-json summary {
-      font-size: 13px;
-      color: var(--muted);
-      cursor: pointer;
-      user-select: none;
-      padding: 8px 0;
-      list-style: none;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    details.raw-json summary::-webkit-details-marker { display: none; }
-    details.raw-json summary::before {
-      content: "▶";
-      font-size: 10px;
-      transition: transform .2s;
-    }
-    details[open].raw-json summary::before { transform: rotate(90deg); }
-    details.raw-json pre {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 16px;
-      font-family: var(--mono);
-      font-size: 12px;
-      overflow-x: auto;
-      color: var(--text);
-      margin-top: 8px;
-      max-height: 400px;
-      overflow-y: auto;
-    }
-
-    /* ── Footer ──────────────────────────────────────────────────────────────── */
-    footer {
-      border-top: 1px solid var(--border);
-      padding: 16px 32px;
-      text-align: center;
-      font-size: 12px;
-      color: var(--muted);
-      background: var(--surface);
-    }
-    footer a { color: var(--muted); text-decoration: none; }
-    footer a:hover { color: var(--accent); }
-
-    .territory { display: block; margin-bottom: 16px; color: var(--muted); font-size: 13px; }
-    .territory select {
-      margin-left: 8px; padding: 4px 8px; color: var(--text); background: var(--bg);
-      border: 1px solid var(--border); border-radius: 6px; font: inherit;
-    }
-    .finding { border-left: 4px solid var(--border); padding: 4px 12px; margin: 8px 0; }
-    .finding.Warning { border-color: var(--yellow); }
-    .finding.Critical { border-color: var(--red); }
-    .table-scroll { overflow-x: auto; }
-
-    /* ── Hidden util ─────────────────────────────────────────────────────────── */
-    [hidden] { display: none !important; }
-
-    @media (max-width: 600px) {
-      header { padding: 14px 16px; flex-wrap: wrap; }
-      header nav { margin-left: 0; width: 100%; }
-      main { padding: 0 16px; }
-      .cards-grid { grid-template-columns: 1fr; }
-    }
-  </style>
+@media (max-width: 760px) {
+  .wrap { padding: 0 16px; }
+  h1 { font-size: 28px; margin-top: 24px; }
+  .file { grid-template-columns: minmax(0, 1fr) auto; }
+  .file .dim, .file output { grid-column: 1; text-align: left; }
+  .file .acts { grid-column: 2; grid-row: 1 / span 2; }
+  .row { display: block; }
+  .row h2 { margin-bottom: 14px; }
+  .stats div { grid-template-columns: minmax(0, 1fr) auto; gap: 0 16px; }
+  .stats dd:nth-of-type(2) { grid-column: 1 / -1; font-size: 13px; }
+  .run .btn { width: 100%; justify-content: center; }
+}
+</style>
 </head>
 <body>
+<div class="wrap">
 
-<header>
-  <span class="logo">🧬</span>
-  <div class="title-group">
-    <h1>Multiomics</h1>
-    <p>Multi-omics analysis in your browser — no server, no installation</p>
-  </div>
-  <nav>
-    <span class="version-badge" id="ver-badge">v…</span>
-    <a href="https://github.com/DilaDeniz/multiomics" target="_blank" rel="noopener">GitHub ↗</a>
-  </nav>
+<header class="top">
+  <div><b>multiomics</b><span class="dim" id="version"></span></div>
+  <a href="https://github.com/DilaDeniz/multiomics">Source code</a>
 </header>
 
 <main>
+  <h1>Variants, expression and methylation in one analysis</h1>
+  <p class="lead">Choose the files you have; one is enough. They are read inside this page and are not uploaded.</p>
 
-  <!-- Upload ---------------------------------------------------------------- -->
-  <div class="upload-card">
-    <div class="section-title">Input Files</div>
-    <div class="inputs">
-      <div class="file-field">
-        <span class="label-text">VCF <span class="opt">(optional)</span></span>
-        <div class="file-input-wrapper" id="vcf-wrapper">
-          <input type="file" id="vcf" accept=".vcf,.gz" aria-label="VCF file">
-          <div class="file-name">Choose .vcf file…</div>
-        </div>
-      </div>
-      <div class="file-field">
-        <span class="label-text">Expression TSV, TPM <span class="opt">(optional)</span></span>
-        <div class="file-input-wrapper" id="tsv-wrapper">
-          <input type="file" id="tsv" accept=".tsv,.txt,.gz" aria-label="Expression TSV file">
-          <div class="file-name">Choose .tsv file…</div>
-        </div>
-      </div>
-      <div class="file-field">
-        <span class="label-text">Methylation BED <span class="opt">(optional)</span></span>
-        <div class="file-input-wrapper" id="bed-wrapper">
-          <input type="file" id="bed" accept=".bed,.bedgraph,.cov,.gz" aria-label="Methylation BED file">
-          <div class="file-name">Choose .bed file…</div>
-        </div>
-      </div>
+  <div class="files">
+    <div class="file">
+      <b>Variants</b><span class="dim">VCF</span><output id="vcf-name"></output>
+      <div class="acts"><button class="btn" data-clear="vcf" hidden>Remove</button>
+        <label class="pick">Choose file<input type="file" id="vcf" accept=".vcf,.gz,.bgz" aria-label="Variants, VCF"></label></div>
     </div>
-    <label class="territory">Sequenced territory for the tumor mutational burden
+    <div class="file">
+      <b>Expression</b><span class="dim">Table of genes by samples, in TPM</span><output id="tsv-name"></output>
+      <div class="acts"><button class="btn" data-clear="tsv" hidden>Remove</button>
+        <label class="pick">Choose file<input type="file" id="tsv" accept=".tsv,.txt,.gz" aria-label="Expression table, TPM"></label></div>
+    </div>
+    <div class="file">
+      <b>Methylation</b><span class="dim">bedGraph, BED6, Bismark coverage or bedMethyl</span><output id="bed-name"></output>
+      <div class="acts"><button class="btn" data-clear="bed" hidden>Remove</button>
+        <label class="pick">Choose file<input type="file" id="bed" accept=".bed,.bedgraph,.cov,.gz" aria-label="Methylation"></label></div>
+    </div>
+  </div>
+  <div class="run">
+    <label>Sequenced region
       <select id="territory">
         <option value="">Detect from the VCF</option>
-        <option value="2800">Whole genome (2800 Mb)</option>
-        <option value="35">Exome (35 Mb)</option>
+        <option value="2800">Whole genome, 2800 Mb</option>
+        <option value="35">Exome, 35 Mb</option>
       </select>
     </label>
-    <button class="analyze-btn" id="analyze-btn" disabled>
-      <span class="icon">⚡</span> Analyze
-    </button>
+    <button class="btn main" id="run" disabled>Run analysis</button>
   </div>
+  <p id="error" role="alert" hidden></p>
+  <div id="results" aria-live="polite" hidden></div>
 
-  <!-- Loading --------------------------------------------------------------- -->
-  <div id="loading" hidden>
-    <div class="spinner"></div>
-    <p>Running analysis…</p>
-  </div>
-
-  <!-- Error ----------------------------------------------------------------- -->
-  <div id="error" hidden></div>
-
-  <!-- Results --------------------------------------------------------------- -->
-  <div id="results" hidden></div>
-
+  <section class="row">
+    <h2>Command-line tool</h2>
+    <div>
+      <p style="max-width:68ch">The installed version uses the same code and adds the analyses that need a reference genome
+        or raw reads: mutational signatures, somatic calling, read counting, single-cell RNA,
+        proteomics, ATAC-seq and copy number.</p>
+      <pre>git clone https://github.com/DilaDeniz/multiomics
+cd multiomics
+cargo build --release --bin multiomics</pre>
+    </div>
+  </section>
 </main>
 
-<footer>
-  <a href="https://github.com/DilaDeniz/multiomics" target="_blank" rel="noopener">DilaDeniz/multiomics</a>
-  &nbsp;·&nbsp; Runs entirely in your browser via WebAssembly &nbsp;·&nbsp;
-  No data leaves your device
-</footer>
+<footer>For research use only; not a diagnostic device. Apache-2.0.</footer>
+</div>
 
 <script type="module">
 import init, { analyze_all, get_version } from './multiomics_wasm.js';
 
 const $ = id => document.getElementById(id);
-const inputs = ['vcf', 'tsv', 'bed'].map($);
-const analyzeBtn = $('analyze-btn');
-const errorEl    = $('error');
-const resultsEl  = $('results');
+const KINDS = ['vcf', 'tsv', 'bed'];
+const files = {};
 let ready = false;
+let result = null;
 
 // ── Files ────────────────────────────────────────────────────────────────────
-function syncInputs() {
-  for (const input of inputs) {
-    const wrapper = $(input.id + '-wrapper');
-    const file = input.files[0];
-    wrapper.querySelector('.file-name').textContent = file ? file.name : 'Choose file…';
-    wrapper.classList.toggle('has-file', Boolean(file));
-  }
-  analyzeBtn.disabled = !ready || !inputs.some(i => i.files[0]);
-}
-inputs.forEach(i => i.addEventListener('change', syncInputs));
+const size = b => b < 1e6 ? `${Math.max(1, Math.round(b / 1e3))} KB` : `${(b / 1e6).toFixed(1)} MB`;
 
-const readFile = async file => file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
+function sync() {
+  for (const kind of KINDS) {
+    const file = files[kind];
+    $(kind + '-name').textContent = file ? `${file.name} (${size(file.size)})` : '';
+    document.querySelector(`[data-clear=${kind}]`).hidden = !file;
+  }
+  $('run').disabled = !ready || !KINDS.some(k => files[k]);
+}
+
+for (const kind of KINDS) {
+  $(kind).addEventListener('change', e => {
+    if (e.target.files[0]) files[kind] = e.target.files[0];
+    e.target.value = '';  // so that the same file can be chosen again
+    sync();
+  });
+  document.querySelector(`[data-clear=${kind}]`).addEventListener('click', () => { delete files[kind]; sync(); });
+}
+
+// Files can be dropped anywhere on the page; the name tells what they are.
+function kindOf(name) {
+  const base = name.toLowerCase().replace(/\.b?gz$/, '');
+  if (base.endsWith('.vcf')) return 'vcf';
+  if (/\.(bed|bedgraph|bedmethyl|cov)$/.test(base)) return 'bed';
+  return /\.(tsv|txt)$/.test(base) ? 'tsv' : null;
+}
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('dragging'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dragging'); });
+addEventListener('drop', e => {
+  e.preventDefault();
+  document.body.classList.remove('dragging');
+  const unknown = [];
+  for (const file of e.dataTransfer.files) {
+    const kind = kindOf(file.name);
+    if (kind) files[kind] = file; else unknown.push(file.name);
+  }
+  showError(unknown.length ? `Not recognised by name: ${unknown.join(', ')}. Use "Choose file" instead.` : '');
+  sync();
+});
+
+const read = async file => file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
 
 function showError(message) {
-  errorEl.textContent = message;
-  errorEl.hidden = false;
+  $('error').textContent = message;
+  $('error').hidden = !message;
 }
 
-analyzeBtn.addEventListener('click', async () => {
-  errorEl.hidden = true;
-  resultsEl.hidden = true;
-  $('loading').hidden = false;
-  analyzeBtn.disabled = true;
+$('run').addEventListener('click', async () => {
+  showError('');
+  $('results').hidden = true;
+  $('run').disabled = true;
+  $('run').textContent = 'Running…';
   try {
-    const [vcf, tsv, bed] = await Promise.all(inputs.map(i => readFile(i.files[0])));
-    await new Promise(r => setTimeout(r, 30));  // let the spinner appear
+    const [vcf, tsv, bed] = await Promise.all(KINDS.map(k => read(files[k])));
+    await new Promise(r => setTimeout(r, 30));  // let the button repaint
     const territory = $('territory').value;
-    const result = JSON.parse(analyze_all(vcf, tsv, bed, territory ? Number(territory) : undefined));
+    result = JSON.parse(analyze_all(vcf, tsv, bed, territory ? Number(territory) : undefined));
     if (result.error) throw new Error(result.error);
-    resultsEl.innerHTML = render(result);
-    resultsEl.hidden = false;
+    $('results').innerHTML = render(result);
+    $('results').hidden = false;
+    $('download').addEventListener('click', download);
+    $('results').scrollIntoView({ block: 'start' });
   } catch (err) {
     showError(err.message ?? String(err));
   } finally {
-    $('loading').hidden = true;
-    syncInputs();
+    $('run').textContent = 'Run analysis';
+    sync();
   }
 });
+
+function download() {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: 'application/json' }));
+  Object.assign(document.createElement('a'), { href: url, download: 'multiomics.json' }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 // ── Building blocks; values are HTML, so text goes through esc() ─────────────
 const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 const count = n => n.toLocaleString('en-US');
-const fixed = (n, d = 2) => n == null ? 'n/a' : n.toFixed(d);
+const fixed = (n, d = 2) => n == null ? 'n/a' : n.toFixed(d).replace('-', '−');
 const percent = f => (f * 100).toFixed(1) + '%';
-const pValue = p => p == null ? 'n/a' : p < 0.001 ? p.toExponential(1) : p.toFixed(3);
-const badge = (text, color = 'blue') => `<span class="badge badge-${color}">${esc(text)}</span>`;
+const pValue = p => p == null ? 'n/a' : p < 0.001 ? p.toExponential(1).replace('-', '−') : p.toFixed(3);
 
-const card = (title, value, sub = '') => `<div class="card">
-  <div class="card-title">${esc(title)}</div><div class="card-value">${value}</div>
-  ${sub ? `<div class="card-sub">${sub}</div>` : ''}</div>`;
+const section = (title, body) => body && `<section class="row"><h2>${esc(title)}</h2><div>${body}</div></section>`;
 
-const section = (title, cards) =>
-  `<div class="section-title" style="margin-top:24px">${esc(title)}</div><div class="cards-grid">${cards.join('')}</div>`;
+/** Rows of [name, value, remark]. */
+const stats = rows => `<dl class="stats">${rows.map(([name, value, remark = '']) =>
+  `<div><dt>${esc(name)}</dt><dd>${value}</dd><dd class="dim">${remark}</dd></div>`).join('')}</dl>`;
 
-const wide = (title, body) =>
-  `<div class="card-wide" style="margin-bottom:16px"><div class="card-title">${esc(title)}</div>${body}</div>`;
+const finding = (level, text) => `<div class="finding ${esc(level)}"><b>${esc(level)}</b><span>${esc(text)}</span></div>`;
 
-const table = (headers, rows) => `<div class="table-scroll"><table class="data-table">
-  <thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
-  <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+/** Table; headers that start with "#" belong to number columns. */
+function table(headers, rows) {
+  const cls = headers.map(h => h[0] === '#' ? ' class="n"' : '');
+  return `<div class="scroll"><table><thead><tr>${headers.map((h, i) => `<th${cls[i]}>${esc(h.replace('#', ''))}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td${cls[i]}>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
 
-const bars = (entries, label) => {
-  const max = Math.max(...entries.map(e => e[1]));
-  return `<div class="sig-list">${entries.map(([name, value]) => `<div class="sig-item">
-    <span class="sig-name">${esc(name)}</span>
-    <div class="sig-bar-bg"><div class="sig-bar" style="width:${max > 0 ? value / max * 100 : 0}%"></div></div>
-    <span class="sig-pct">${label(value)}</span></div>`).join('')}</div>`;
+const chromOrder = c => {
+  const s = c.replace(/^chr/, '');
+  return /^\d+$/.test(s) ? Number(s) : ({ X: 100, Y: 101, M: 102, MT: 102 })[s] ?? 200;
 };
+
+/** Variants and methylation above each other on one axis of chromosomes. */
+function tracks(g, e) {
+  const list = [];
+  if (g) list.push(['Variants', '--bar', c => g.per_chrom[c]?.total, count, 0]);
+  if (e) list.push(['Mean methylation', '--meth', c => e.per_chrom[c]?.mean_methylation, v => v.toFixed(1) + '%', 100]);
+  const chroms = [...new Set([g, e].flatMap(m => m ? Object.keys(m.per_chrom) : []))]
+    .filter(c => chromOrder(c) < 200).sort((a, b) => chromOrder(a) - chromOrder(b));
+  if (!chroms.length) return '';
+  // Drawn at the size it is shown, so that the labels stay readable on a phone.
+  const W = Math.max(chroms.length * 24, Math.min(776, innerWidth - 32)), H = 92, GAP = 34, slot = W / chroms.length, bar = Math.min(44, slot * 0.72);
+  let y = 0, out = '';
+  for (const [name, color, value, show, fixedMax] of list) {
+    const max = fixedMax || Math.max(1, ...chroms.map(c => value(c) ?? 0));
+    out += `<text class="name" x="0" y="${y + 14}">${name}</text>`;
+    const base = y + GAP + H;
+    chroms.forEach((c, k) => {
+      const v = value(c);
+      if (v == null) return;
+      const x = slot * (k + 0.5), h = v / max * H;
+      out += `<rect x="${x - bar / 2}" y="${base - h}" width="${bar}" height="${h}" fill="var(${color})"><title>${esc(c)}: ${show(v)}</title></rect>`;
+      if (chroms.length <= 12) out += `<text x="${x}" y="${base - h - 5}" text-anchor="middle">${show(v)}</text>`;
+    });
+    out += `<line x1="0" x2="${W}" y1="${base}" y2="${base}" stroke="var(--ink)"/>`;
+    y = base + 14;
+  }
+  chroms.forEach((c, k) => {
+    out += `<text x="${slot * (k + 0.5)}" y="${y + 4}" text-anchor="middle">${esc(chroms.length > 12 ? c.replace(/^chr/, '') : c)}</text>`;
+  });
+  return `<div class="scroll"><svg viewBox="0 0 ${W} ${y + 10}" style="width:${W}px" role="img" aria-label="Values by chromosome">${out}</svg></div>`;
+}
 
 // ── Report ───────────────────────────────────────────────────────────────────
 function render({ genomics: g, transcriptomics: t, epigenomics: e, integration: i, sample_context: ctx }) {
-  let html = '';
-  if (i.insights.length) {
-    html += wide('Findings', i.insights.map(f =>
-      `<div class="finding ${esc(f.level)}"><b>${esc(f.level)}</b> ${esc(f.message)}</div>`).join(''));
-  }
-  if (ctx.warnings.length) html += wide('Input', ctx.warnings.map(w => `<div class="finding Warning">${esc(w)}</div>`).join(''));
-  if (g) html += renderGenomics(g);
-  if (t) html += renderTranscriptomics(t);
-  if (e) html += renderEpigenomics(e);
-  html += renderIntegration(i);
-  return html + `<p class="card-sub">For research use only; not a diagnostic device.</p>
-    <details class="raw-json"><summary>Raw JSON output</summary>
-    <pre>${esc(JSON.stringify({ genomics: g, transcriptomics: t, epigenomics: e, integration: i, sample_context: ctx }, null, 2).slice(0, 200000))}</pre></details>`;
+  const order = ['Critical', 'Warning', 'Info'];
+  const findings = ctx.warnings.map(w => ['Warning', w]).concat(i.insights.map(f => [f.level, f.message]))
+    .sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]));
+  return section('Findings', findings.map(f => finding(...f)).join('') +
+      '<p style="margin-top:16px"><button class="btn" id="download">Download all results (JSON)</button></p>') +
+    section('By chromosome', tracks(g, e)) +
+    (g ? section('Variants', renderGenomics(g)) : '') +
+    (t ? section('Expression', renderTranscriptomics(t)) : '') +
+    (e ? section('Methylation', renderEpigenomics(e)) : '') +
+    section('Across modalities', renderIntegration(i));
 }
 
 function renderGenomics(g) {
-  const cards = [
-    card('Variants', count(g.total_variants), `${count(g.snp_count)} SNVs · ${count(g.indel_count)} indels`),
-    card('Ti / Tv ratio', g.titv_ratio ? fixed(g.titv_ratio) : 'n/a'),
+  const rows = [
+    ['Variants', count(g.total_variants), `${count(g.snp_count)} SNVs, ${count(g.indel_count)} indels`],
+    ['Transitions per transversion', g.titv_ratio ? fixed(g.titv_ratio) : 'n/a', 'about 2 for genomes, 3 for exomes'],
   ];
-  if (g.n_filtered) cards.push(card('Failed FILTER', count(g.n_filtered), 'left out'));
-  if (g.tmb) {
-    cards.push(card('Tumor mutational burden', `${fixed(g.tmb.tmb, 1)} <small>per Mb</small>`,
-      `${badge(g.tmb.tmb_class, g.tmb.tmb_class === 'TMB-H' ? 'yellow' : 'blue')} ${esc(g.tmb.genome_mb_source)}`));
-  }
-  if (g.msi) cards.push(card('Microsatellites', badge(g.msi.msi_class, g.msi.msi_class === 'MSI-H' ? 'yellow' : 'blue'), esc(g.msi.method)));
-  if (g.hrd) cards.push(card('Homologous recombination', badge(g.hrd.hrd_class, g.hrd.hrd_class === 'HRD-HIGH' ? 'red' : 'blue')));
-  let html = section('Genomics', cards);
+  if (g.n_filtered) rows.push(['Failed FILTER', count(g.n_filtered), 'left out']);
+  if (g.tmb) rows.push(['Mutations per Mb', fixed(g.tmb.tmb, 1), `${esc(g.tmb.tmb_class)}, ${esc(g.tmb.genome_mb_source)}`]);
+  if (g.msi) rows.push(['Microsatellites', esc(g.msi.msi_class), esc(g.msi.method)]);
+  if (g.hrd) rows.push(['Homologous recombination', esc(g.hrd.hrd_class), 'from the sizes of the indels']);
+  let html = stats(rows);
   const sig = g.cosmic_signatures;
   if (sig && sig.spectrum_6ch.total_snvs) {
-    const names = ['C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G'];
-    html += wide('Substitution types', bars(names.map((n, k) => [n, sig.spectrum_6ch.fractions[k]]), percent) +
-      '<p class="card-sub">Mutational signatures need the sequence around each variant: run the command-line tool with --reference.</p>');
+    const shares = sig.spectrum_6ch.fractions, max = Math.max(...shares);
+    html += '<h3>Substitution types</h3>' + ['C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G'].map((n, k) =>
+      `<div class="bar"><span>${esc(n)}</span><i style="width:${max > 0 ? shares[k] / max * 100 : 0}%"></i><span>${percent(shares[k])}</span></div>`).join('');
   }
   return html;
 }
 
 function renderTranscriptomics(t) {
-  let html = section('Transcriptomics', [
-    card('Expressed genes', count(t.expressed_genes), `of ${count(t.total_genes)}`),
-    card('Samples', count(t.sample_count), esc(t.sample_names.slice(0, 6).join(', '))),
+  let html = stats([
+    ['Expressed genes', count(t.expressed_genes), `of ${count(t.total_genes)}`],
+    ['Samples', count(t.sample_count), esc(t.sample_names.slice(0, 6).join(', ')) + (t.sample_count > 6 ? ' and more' : '')],
   ]);
   if (t.diff_expr && t.de_groups) {
     const top = t.diff_expr.filter(d => d.padj != null && d.padj < 0.05 && Math.abs(d.log2_fold_change) >= 1)
       .sort((a, b) => a.padj - b.padj);
     const [control, group] = t.de_groups.map(s => esc(s.join(', ')));
-    html += wide('Differential expression', `<p class="card-sub">${group} against ${control}. ${esc(t.de_method)}. ` +
-      `${count(top.length)} genes with padj &lt; 0.05 and a change of at least two-fold.</p>` +
-      (top.length ? table(['Gene', 'log2FC', 'padj'],
-        top.slice(0, 15).map(d => [esc(d.gene_id), fixed(d.log2_fold_change), pValue(d.padj)])) : ''));
+    html += `<h3>Differential expression</h3><p class="dim">${group} against ${control}. ${esc(t.de_method)}. ` +
+      `${count(top.length)} genes with adjusted p below 0.05 and at least a two-fold change${top.length > 15 ? '; the first 15 are shown' : ''}.</p>` +
+      (top.length ? table(['Gene', '#log₂ fold change', '#Adjusted p'],
+        top.slice(0, 15).map(d => [esc(d.gene_id), fixed(d.log2_fold_change), pValue(d.padj)])) : '');
   }
   return html;
 }
 
 function renderEpigenomics(e) {
-  const cards = [
-    card('Global methylation', fixed(e.global_methylation_pct, 1) + '%', `${count(e.total_sites)} CpG sites`),
-    card('Hypermethylated regions', count(e.hypermethylated.length)),
-    card('Hypomethylated regions', count(e.hypomethylated.length)),
+  const rows = [
+    ['Mean methylation', fixed(e.global_methylation_pct, 1) + '%', `${count(e.total_sites)} CpG sites`],
+    ['Hypermethylated regions', count(e.hypermethylated.length)],
+    ['Hypomethylated regions', count(e.hypomethylated.length)],
   ];
   const age = e.methylation_age;
   if (age) {
-    cards.push(card('Methylation age', `${fixed(age.biological_age, 1)} <small>years</small>`,
-      `${age.cpgs_found} of ${age.cpgs_total} clock CpGs · ${esc(age.confidence)} confidence`));
+    rows.push(['Methylation age', `${fixed(age.biological_age, 1)} years`,
+      `Horvath 2013; ${age.cpgs_found} of ${age.cpgs_total} CpGs measured, ${esc(age.confidence.toLowerCase())} confidence`]);
   }
-  return section('Epigenomics', cards);
+  return stats(rows);
 }
 
 function renderIntegration(i) {
   let html = '';
   if (i.immune_evasion) {
     const s = i.immune_evasion;
-    const color = { HIGH: 'red', MODERATE: 'yellow' }[s.evasion_class] ?? 'green';
-    html += wide('Immune evasion', `<div class="gauge-row"><div class="gauge-track">
-      <div class="gauge-fill" style="width:${s.immune_evasion_score * 100}%;background:var(--${color})"></div></div>
-      <div class="gauge-val">${fixed(s.immune_evasion_score)}</div></div>${badge(s.evasion_class, color)}`);
+    html += stats([['Immune evasion score', fixed(s.immune_evasion_score), `${esc(s.evasion_class.toLowerCase())}; a heuristic from 0 to 1, not clinically validated`]]);
   }
   if (i.correlations.length) {
-    html += wide('Correlation between modalities', table(['Pair', 'Measured across genes', 'Spearman ρ', 'p', 'Genes'],
-      i.correlations.map(c => [`${esc(c.modality_a)} × ${esc(c.modality_b)}`, esc(c.measure), fixed(c.rho, 3), pValue(c.p_value), count(c.n_genes)])));
+    html += '<h3>Correlation</h3>' + table(['Modalities', 'Measured across genes', '#Spearman ρ', '#p', '#Genes'],
+      i.correlations.map(c => [`${esc(c.modality_a)}, ${esc(c.modality_b)}`, esc(c.measure), fixed(c.rho, 3), pValue(c.p_value), count(c.n_genes)]));
   }
   const pathways = i.top_pathways.filter(p => p.padj < 0.05).slice(0, 10);
   if (pathways.length) {
-    html += wide('Enriched pathways', table(['Pathway', 'Overlap', 'padj'],
-      pathways.map(p => [esc(p.pathway_name), `${p.overlap} of ${p.pathway_size}`, pValue(p.padj)])));
+    html += '<h3>Enriched pathways</h3>' + table(['Pathway', '#Genes found', '#Adjusted p'],
+      pathways.map(p => [esc(p.pathway_name), `${p.overlap} of ${p.pathway_size}`, pValue(p.padj)]));
   }
-  return html && `<div class="section-title" style="margin-top:24px">Integration</div>${html}`;
+  return html;
 }
 
 try {
   await init();
-  $('ver-badge').textContent = 'v' + get_version();
+  $('version').textContent = get_version();
   ready = true;
-  syncInputs();
+  sync();
 } catch (err) {
-  showError('Failed to load the WebAssembly module: ' + err);
+  showError('The analysis module could not be loaded: ' + err);
 }
 </script>
 </body>

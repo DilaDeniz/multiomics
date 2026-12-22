@@ -111,7 +111,7 @@ pub fn compute_immune_evasion(transcr: &TranscriptomicsSummary) -> Option<Immune
 
     let note = if detected_genes.len() < 3 {
         Some(format!(
-            "Only {}/{} checkpoint genes detected — immune evasion score may be unreliable",
+            "Only {}/{} checkpoint genes detected; the immune evasion score may be unreliable",
             detected_genes.len(),
             CHECKPOINT_GENES.len()
         ))

@@ -280,7 +280,7 @@ pub fn detect_signatures_from_6ch(spec: &SbsSpectrum6) -> MutationalSignatureRes
 
     let note = if spec.total_snvs < 50 {
         Some(format!(
-            "Only {} SNVs in spectrum — COSMIC signature attribution may be unreliable (≥50 recommended)",
+            "Only {} SNVs in spectrum: COSMIC signature attribution may be unreliable (≥50 recommended)",
             spec.total_snvs
         ))
     } else {
@@ -691,12 +691,12 @@ pub fn compute_mutational_signatures_with_context(
 
     let note = if spectrum.total < 50 {
         Some(format!(
-            "Only {} SNVs with resolvable context — COSMIC attribution may be unreliable (≥50 recommended)",
+            "Only {} SNVs with resolvable context: COSMIC attribution may be unreliable (≥50 recommended)",
             spectrum.total
         ))
     } else if cosine < 0.85 {
         Some(format!(
-            "Reconstruction cosine {:.2} — spectrum poorly explained by the reference catalogue",
+            "Reconstruction cosine {:.2}: spectrum poorly explained by the reference catalogue",
             cosine
         ))
     } else {

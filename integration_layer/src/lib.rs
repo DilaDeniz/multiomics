@@ -180,7 +180,7 @@ pub fn run_integration_with(m: Modalities, opts: &IntegrationOptions) -> Result<
     if !paradoxes.is_empty() {
         insights.push(Insight::info(
             InsightModality::Integration,
-            format!("{} multi-modal paradoxes detected — see report for details", paradoxes.len()),
+            format!("{} genes have signals that conflict between modalities.", paradoxes.len()),
         ));
     }
 
@@ -195,7 +195,7 @@ pub fn run_integration_with(m: Modalities, opts: &IntegrationOptions) -> Result<
         insights.push(Insight::warn(
             InsightModality::Integration,
             format!(
-                "{silenced_with_variants} genes silenced with high-impact variants — possible \
+                "{silenced_with_variants} genes silenced with high-impact variants: possible \
                  tumor suppressor candidates"
             ),
         ));
@@ -376,7 +376,7 @@ fn biomarker_insights(
             out.push(Insight::warn(
                 Integration,
                 format!(
-                    "Purity estimates discordant between VAF ({:.0}%) and methylation ({:.0}%) — \
+                    "Purity estimates discordant between VAF ({:.0}%) and methylation ({:.0}%): \
                      possible tumor heterogeneity",
                     v * 100.0,
                     meth * 100.0
@@ -390,7 +390,7 @@ fn biomarker_insights(
             out.push(Insight::warn(
                 Genomics,
                 format!(
-                    "{} kataegis loci detected — clustered mutations as left by APOBEC/AID activity",
+                    "{} kataegis loci detected: clustered mutations as left by APOBEC/AID activity",
                     g.kataegis_loci.len()
                 ),
             ));
@@ -423,7 +423,7 @@ fn biomarker_insights(
             (None, Some(s)) => out.push(Insight::warn(
                 Genomics,
                 format!(
-                    "MSI-H pattern (score = {:.2}) — suggests mismatch repair deficiency; confirm \
+                    "MSI-H pattern (score = {:.2}): suggests mismatch repair deficiency; confirm \
                      with MSI-PCR or MMR immunohistochemistry",
                     s.msi_score
                 ),
@@ -451,7 +451,7 @@ fn biomarker_insights(
     if immune.is_some_and(|i| i.evasion_class == "HIGH") {
         out.push(Insight::warn(
             Transcriptomics,
-            "HIGH immune evasion score — checkpoint genes are strongly expressed relative to \
+            "HIGH immune evasion score: checkpoint genes are strongly expressed relative to \
              antigen presentation",
         ));
     }

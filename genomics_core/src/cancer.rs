@@ -70,7 +70,7 @@ pub fn compute_tmb(total_variants: u64, genome_mb: f64, genome_mb_source: &str) 
         note: germline_like.then(|| {
             format!(
                 "{tmb:.0} variants/Mb is a germline-scale burden. TMB is defined on somatic \
-                 mutations — supply a tumour/normal-filtered VCF."
+                 mutations; supply a tumour/normal-filtered VCF."
             )
         }),
     }
@@ -155,9 +155,9 @@ pub fn compute_msi(variants: &[VariantRecord]) -> MsiResult {
     };
 
     let note = if total_indels < 30 {
-        "Low indel count — MSI result may be unreliable"
+        "Low indel count: MSI result may be unreliable"
     } else {
-        "Heuristic without repeat context — supply --reference for the validated MSIseq rule"
+        "Heuristic without repeat context; supply --reference for the MSIseq rule"
     };
 
     MsiResult {
@@ -232,7 +232,7 @@ pub fn compute_msi_with_reference(
     res.method = "MSIseq rule (simple-repeat indels/Mb > 0.395)".to_string();
     if germline_like {
         res.msi_class = "INDETERMINATE".to_string();
-        res.note = Some("Germline-scale call set — MSI is defined on somatic indels".to_string());
+        res.note = Some("Germline-scale call set; MSI is defined on somatic indels".to_string());
     } else {
         res.msi_class = if per_mb > MSISEQ_S_IND_CUTOFF { "MSI-H" } else { "MSS" }.to_string();
         res.note = Some(
@@ -504,7 +504,7 @@ pub struct HrdScore {
     pub hrd_indel_score: f64,
     /// "HRD-HIGH" (score > 0.25), "HRD-INTERMEDIATE" (0.1–0.25), "HRD-LOW" (< 0.1).
     pub hrd_class: String,
-    /// Note when total_indels < 50: "Low indel count — result may be unreliable".
+    /// Note when total_indels < 50: "Low indel count: result may be unreliable".
     pub note: Option<String>,
     /// True when microhomology-based scoring was used (reference FASTA was provided).
     #[serde(default)]
@@ -618,7 +618,7 @@ fn hrd_score(variants: &[VariantRecord], ref_seqs: Option<&RefSeqs>) -> HrdScore
         hrd_indel_score,
         hrd_class: hrd_class.to_string(),
         note: (total_indels < 50)
-            .then(|| "Low indel count — result may be unreliable".to_string()),
+            .then(|| "Low indel count: result may be unreliable".to_string()),
         reference_used: ref_seqs.is_some(),
     }
 }

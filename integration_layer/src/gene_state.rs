@@ -276,12 +276,12 @@ fn build_description(
         GeneState::Poised => {
             let tpm_str = mean_tpm.map(|t| format!("{t:.1}")).unwrap_or_else(|| "N/A".to_string());
             let meth_str = mean_meth.map(|m| format!("{m:.1}%")).unwrap_or_else(|| "N/A".to_string());
-            format!("Low expression (TPM={tpm_str}) with low methylation ({meth_str}) — gene accessible but not actively transcribed")
+            format!("Low expression (TPM={tpm_str}) with low methylation ({meth_str}): the gene is accessible but not actively transcribed")
         }
         GeneState::Bivalent => {
             let tpm_str = mean_tpm.map(|t| format!("{t:.1}")).unwrap_or_else(|| "N/A".to_string());
             let meth_str = mean_meth.map(|m| format!("{m:.1}%")).unwrap_or_else(|| "N/A".to_string());
-            format!("Low expression (TPM={tpm_str}) with high methylation ({meth_str}) — conflicting bivalent marks")
+            format!("Low expression (TPM={tpm_str}) with high methylation ({meth_str}): conflicting bivalent marks")
         }
         GeneState::VariantDriven => {
             let qual_str = max_variant_qual
@@ -299,7 +299,7 @@ fn build_description(
         GeneState::Paradoxical => {
             let meth_str = mean_meth.map(|m| format!("{m:.1}%")).unwrap_or_else(|| "N/A".to_string());
             let tpm_str = mean_tpm.map(|t| format!("{t:.1}")).unwrap_or_else(|| "N/A".to_string());
-            format!("Methylated ({meth_str}) but actively expressed (TPM={tpm_str}) — see paradox report")
+            format!("Methylated ({meth_str}) but actively expressed (TPM={tpm_str}): conflicting signals")
         }
         GeneState::Unknown => {
             "State could not be determined from available multi-modal data".to_string()

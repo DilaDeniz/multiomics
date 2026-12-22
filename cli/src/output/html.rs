@@ -29,6 +29,7 @@ pub fn write_html_report(r: &Results, cfg: &Config, ctx: &SampleContext, output_
 
 fn render(r: &Results, cfg: &Config, ctx: &SampleContext) -> String {
     let theme = match cfg.output.color_scheme {
+        ColorScheme::Auto => "auto",
         ColorScheme::Dark => "dark",
         ColorScheme::Light => "light",
     };
@@ -38,7 +39,7 @@ fn render(r: &Results, cfg: &Config, ctx: &SampleContext) -> String {
     }
     body += &summary_cards(r, cfg);
     body += &insights(&r.integration);
-    body += &context(ctx);
+    body += &context_notes(ctx);
     if let Some(svg) = circos_for(r, ctx) {
         body += &section("Genome overview", &svg);
     }
@@ -55,23 +56,24 @@ fn render(r: &Results, cfg: &Config, ctx: &SampleContext) -> String {
             by_chrom(&e.per_chrom).into_iter().map(|(c, m)| (c.to_string(), m.mean_methylation)).collect();
         body += &section(
             "Mean methylation by chromosome",
-            &columns("Mean methylation by chromosome", &data, 0, "%", Some(100.0)),
+            &columns("Mean methylation by chromosome", &data, "%", Some(100.0)),
         );
         body += &clock(e);
     }
     body += &integration(&r.integration);
     body += &modules::sections(r);
 
+    let nav = contents(&body);
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"{theme}\">\n<head>\n<meta charset=\"UTF-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n\
-         <style>\n{STYLE}</style>\n</head>\n<body>\n<main>\n<header><h1>{title}</h1>\
-         <p class=\"dim\">{time} · multiomics {version} · {secs:.1} s on {threads} threads</p></header>\n\
-         {body}\n<footer class=\"dim\">For research use only; not a diagnostic device. \
-         <a href=\"https://github.com/DilaDeniz/multiomics\">multiomics</a>, Apache-2.0</footer>\n\
-         </main>\n</body>\n</html>\n",
+         <style>\n{STYLE}</style>\n</head>\n<body>\n<div class=\"page\">\n<header><h1>{title}</h1>{facts}</header>\n\
+         <div class=\"body\">\n<nav aria-label=\"Sections\">{nav}</nav>\n<main>\n{body}</main>\n</div>\n\
+         <footer>For research use only; not a diagnostic device. Made with \
+         <a href=\"https://github.com/DilaDeniz/multiomics\">multiomics</a> {version} in {secs:.1} s on \
+         {threads} threads.</footer>\n</div>\n</body>\n</html>\n",
         title = esc(&cfg.output.report_title),
-        time = jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M UTC"),
+        facts = facts(r, ctx),
         version = env!("CARGO_PKG_VERSION"),
         secs = r.elapsed_secs,
         threads = r.threads,
@@ -89,7 +91,24 @@ fn circos_for(r: &Results, ctx: &SampleContext) -> Option<String> {
 // ── Building blocks; values are HTML, so text must go through `esc` ──────────
 
 pub fn section(title: &str, body: &str) -> String {
-    format!("<section>\n<h2>{}</h2>\n{body}\n</section>\n", esc(title))
+    let words: Vec<String> = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    format!("<section id=\"{}\"><h2>{}</h2>\n{body}\n</section>\n", words.join("-"), esc(title))
+}
+
+/// Links to the sections of `body`, as written by [`section`].
+fn contents(body: &str) -> String {
+    body.split("<section id=\"")
+        .skip(1)
+        .filter_map(|s| {
+            let (id, rest) = s.split_once("\"><h2>")?;
+            let (title, _) = rest.split_once("</h2>")?;
+            Some(format!("<a href=\"#{id}\">{title}</a>"))
+        })
+        .collect()
 }
 
 pub fn card(title: &str, stats: &[(&str, String)]) -> String {
@@ -111,11 +130,24 @@ pub fn note(level: &str, tag: &str, text: &str) -> String {
     format!("<p class=\"note {level}\"><b>{}</b> {}</p>\n", esc(tag), esc(text))
 }
 
+/// Table whose number columns are right-aligned; the first column names the row.
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let head: String = headers.iter().map(|h| format!("<th>{}</th>", esc(h))).collect();
+    let is_number = |c: &str| {
+        let c = c.trim_start_matches("<b>");
+        c.starts_with(|c: char| c.is_ascii_digit() || "+-−".contains(c)) && c.chars().count() <= 24
+    };
+    let class = |i: usize| {
+        let mut filled = rows.iter().filter_map(|r| r.get(i)).filter(|c| !c.is_empty() && *c != "n/a").peekable();
+        if i > 0 && filled.peek().is_some() && filled.all(|c| is_number(c)) { " class=\"n\"" } else { "" }
+    };
+    let classes: Vec<&str> = (0..headers.len()).map(class).collect();
+    let head: String = headers.iter().zip(&classes).map(|(h, k)| format!("<th{k}>{}</th>", esc(h))).collect();
     let body: String = rows
         .iter()
-        .map(|r| format!("<tr>{}</tr>\n", r.iter().map(|c| format!("<td>{c}</td>")).collect::<String>()))
+        .map(|r| {
+            let cells: String = r.iter().zip(&classes).map(|(c, k)| format!("<td{k}>{c}</td>")).collect();
+            format!("<tr>{cells}</tr>\n")
+        })
         .collect();
     format!("<div class=\"scroll\"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>\n")
 }
@@ -158,9 +190,6 @@ fn summary_cards(r: &Results, cfg: &Config) -> String {
         if g.n_filtered > 0 {
             stats.push(("Failed FILTER (left out)", thousands(g.n_filtered)));
         }
-        if let Some(s) = &g.sample {
-            stats.push(("Sample", esc(s)));
-        }
         out.push(card("Genomics", &stats));
     }
     if let Some(t) = &r.transcriptomics {
@@ -198,26 +227,43 @@ fn summary_cards(r: &Results, cfg: &Config) -> String {
     if out.is_empty() {
         String::new()
     } else {
-        cards(&out)
+        section("Overview", &cards(&out))
     }
 }
 
-fn context(ctx: &SampleContext) -> String {
-    let mut stats = vec![("Species", esc(ctx.species.as_str()))];
+/// What is known about the sample, for the head of the page.
+fn facts(r: &Results, ctx: &SampleContext) -> String {
+    let mut facts = Vec::new();
+    if let Some(s) = r.genomics.as_ref().and_then(|g| g.sample.as_ref()) {
+        facts.push(("Sample", esc(s)));
+    }
+    if r.genomics.is_some() || r.transcriptomics.is_some() || r.epigenomics.is_some() {
+        facts.push(("Species", esc(ctx.species.as_str())));
+    }
     if let Some(b) = &ctx.genome_build {
-        stats.push(("Genome build", esc(b)));
+        facts.push(("Genome build", esc(b)));
     }
     if let Some(a) = ctx.genomics_assay {
-        stats.push(("Genomics assay", esc(a.as_str())));
+        facts.push(("Variant assay", esc(a.as_str())));
     }
     if let Some(a) = ctx.epigenomics_assay {
-        stats.push(("Epigenomics assay", esc(a.as_str())));
+        facts.push(("Methylation assay", esc(a.as_str())));
     }
+    facts.push(("Created", jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M UTC").to_string()));
+    let items: String = facts.iter().map(|(k, v)| format!("<div><dt>{k}</dt><dd>{v}</dd></div>")).collect();
+    format!("<dl class=\"facts\">{items}</dl>")
+}
+
+fn context_notes(ctx: &SampleContext) -> String {
+    let mut out: String = ctx.warnings.iter().map(|w| note("warn", "Warning", w)).collect();
     if let Some(p) = &ctx.suggested_preset {
-        stats.push(("Suggested preset", format!("{} ({})", esc(&p.preset), esc(&p.reason))));
+        out += &note("info", "Preset", &format!("--preset {} may fit better: {}.", p.preset, p.reason));
     }
-    let warnings: String = ctx.warnings.iter().map(|w| note("warn", "Warning", w)).collect();
-    section("Detected from the input", &(cards(&[card("Sample", &stats)]) + &warnings))
+    if out.is_empty() {
+        out
+    } else {
+        section("About the input", &out)
+    }
 }
 
 fn insights(i: &IntegrationSummary) -> String {
@@ -240,7 +286,7 @@ fn insights(i: &IntegrationSummary) -> String {
 
 fn genomics(g: &GenomicsSummary) -> String {
     let data: Vec<_> = by_chrom(&g.per_chrom).into_iter().map(|(c, d)| (c.to_string(), d.total as f64)).collect();
-    let mut out = section("Variants by chromosome", &columns("Variants by chromosome", &data, 0, "", None));
+    let mut out = section("Variants by chromosome", &columns("Variants by chromosome", &data, "", None));
     let n = g.af_histogram.len();
     if g.af_histogram.iter().any(|c| *c > 0) {
         let data: Vec<_> = g
@@ -252,7 +298,7 @@ fn genomics(g: &GenomicsSummary) -> String {
                 (format!("{:.2}–{:.2}", edge(i), edge(i + 1)), *c as f64)
             })
             .collect();
-        out += &section("Allele frequencies", &columns("Variants by allele frequency", &data, 0, "", None));
+        out += &section("Allele frequencies", &columns("Variants by allele frequency", &data, "", None));
     }
     out
 }
@@ -269,8 +315,7 @@ fn cancer(g: &GenomicsSummary, i: &IntegrationSummary) -> String {
         ];
         top.push(card("Tumor mutational burden", &stats));
         if t.tmb_class == "TMB-H" {
-            let text = "10 mutations per Mb is the cutoff used for pembrolizumab, where an approved \
-                        test has to establish it.";
+            let text = "High means at least 10 mutations per Mb. Clinical use needs an approved test.";
             notes += &note("info", "TMB", text);
         }
         notes += &t.note.as_deref().map_or(String::new(), |n| note("info", "TMB", n));
@@ -376,7 +421,7 @@ fn cancer(g: &GenomicsSummary, i: &IntegrationSummary) -> String {
                 let names = ["C>A", "C>G", "C>T", "T>A", "T>C", "T>G"];
                 let data: Vec<_> =
                     names.iter().zip(s.spectrum_6ch.fractions).map(|(n, f)| (n.to_string(), f * 100.0)).collect();
-                body += &columns("Substitution types", &data, 0, "%", None);
+                body += &columns("Substitution types", &data, "%", None);
             }
         }
         if !s.dominant_signatures.is_empty() {
@@ -424,7 +469,7 @@ fn transcriptomics(t: &TranscriptomicsSummary, cfg: &Config) -> String {
     let top: Vec<_> = t.top_100_expressed.iter().take(20).cloned().collect();
     let mut out = String::new();
     if !top.is_empty() {
-        out += &section("Highest expression (mean)", &ranked("Highest mean expression", &top, 0, ""));
+        out += &section("Highest expression", &ranked("Highest mean expression", &top, ""));
     }
     out += &volcano(t, cfg);
     if let Some(pca) = &t.sample_pca {
@@ -613,8 +658,8 @@ fn integration(i: &IntegrationSummary) -> String {
         );
         out += &section("Joint factors", &(text + &table(&headers, &rows)));
     }
-    out += &pathways("Pathway enrichment (built-in core gene lists)", &i.top_pathways);
-    out += &pathways("Enrichment in the GMT gene sets", &i.custom_pathways);
+    out += &pathways("Enriched pathways", &i.top_pathways);
+    out += &pathways("Enriched GMT gene sets", &i.custom_pathways);
     if !i.gsea.is_empty() {
         let mut sets: Vec<_> = i.gsea.iter().collect();
         sets.sort_by(|a, b| a.padj.total_cmp(&b.padj).then(b.nes.abs().total_cmp(&a.nes.abs())));
@@ -656,7 +701,7 @@ fn pathways(title: &str, list: &[EnrichmentResult]) -> String {
                 esc(&r.pathway_name),
                 format!("{} of {}", r.overlap, r.pathway_size),
                 p_value(r.p_value),
-                if r.padj < 0.05 { badge("good", &padj) } else { padj },
+                if r.padj < 0.05 { format!("<b>{padj}</b>") } else { padj },
             ]
         })
         .collect();
@@ -772,5 +817,19 @@ mod tests {
         let html = page(&r, &cfg);
         assert!(html.contains("<h1>A &lt;b&gt; &amp; c</h1>") && html.contains("data-theme=\"light\""));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn contents_link_to_every_section() {
+        let body = section("A & b: c", "x") + &section("Second", "");
+        assert_eq!(contents(&body), "<a href=\"#a-b-c\">A &amp; b: c</a><a href=\"#second\">Second</a>");
+        assert!(body.contains("id=\"a-b-c\""));
+    }
+
+    #[test]
+    fn only_number_columns_are_right_aligned() {
+        let row = |a: &str, b: &str, c: &str| [a, b, c].map(String::from).to_vec();
+        let html = table(&["1", "n", "text"], &[row("1", "-0.5", "x"), row("2", "n/a", "3 mm")]);
+        assert!(html.contains("<th>1</th><th class=\"n\">n</th><th>text</th>"), "{html}");
     }
 }

@@ -297,7 +297,7 @@ fn check_differential_expression(
         out.push(Insight::crit(
             InsightModality::Transcriptomics,
             format!(
-                "{sig} genes are differentially expressed ({criterion}) — large-scale \
+                "{sig} genes are differentially expressed ({criterion}): large-scale \
                  transcriptional reprogramming."
             ),
         ));
@@ -508,7 +508,7 @@ fn check_silencing_signature(
             InsightModality::Integration,
             format!(
                 "Multi-omic silencing signature: {} carry a high-impact variant, are not expressed \
-                 and are heavily methylated — consistent with two-hit inactivation.",
+                 and are heavily methylated, consistent with two-hit inactivation.",
                 examples(&methylated)
             ),
         ));

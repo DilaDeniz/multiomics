@@ -147,7 +147,7 @@ pub fn detect_paradoxes(m: &Modalities, de_cutoffs: &DeThresholds) -> Vec<GenePa
             if meth > 70.0 && tpm > 10.0 {
                 let summary = format!(
                     "{gene}: mean methylation={meth:.1}% but mean TPM={tpm:.1} \
-                     — unexpected if the annotated CpGs lie in the promoter",
+                     (unexpected if the annotated CpGs lie in the promoter)",
                 );
                 paradoxes.push(GeneParadox {
                     gene: gene.to_string(),
@@ -195,8 +195,8 @@ pub fn detect_paradoxes(m: &Modalities, de_cutoffs: &DeThresholds) -> Vec<GenePa
         if let Some((lfc, pj)) = de_result {
             if variants_known && !in_variants {
                 let summary = format!(
-                    "{gene}: |log2FC|={lfc:.2} (padj={pj:.2e}) but no high-impact variant detected \
-                     — epigenetic or post-transcriptional driver likely",
+                    "{gene}: |log2FC|={lfc:.2} (padj={pj:.2e}) but no high-impact variant detected; \
+                     an epigenetic or post-transcriptional driver likely",
                     lfc = lfc.abs(),
                 );
                 paradoxes.push(GeneParadox {
@@ -231,8 +231,8 @@ pub fn detect_paradoxes(m: &Modalities, de_cutoffs: &DeThresholds) -> Vec<GenePa
         // MultiHit: n_modalities >= 2
         if n_modalities >= 2 {
             let summary = format!(
-                "{gene}: abnormal in {n_modalities} modalities \
-                 — high-priority multi-hit candidate",
+                "{gene}: abnormal in {n_modalities} modalities; \
+                 a multi-hit candidate",
             );
             paradoxes.push(GeneParadox {
                 gene: gene.to_string(),

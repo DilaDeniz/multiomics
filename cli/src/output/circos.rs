@@ -87,7 +87,7 @@ pub fn circos(genomics: Option<&GenomicsSummary>, epigen: Option<&EpigenomicsSum
         if let Some((n, d)) = density(name, mb).filter(|d| d.0 > 0) {
             let title = format!("Chr {name}: {} variants, {} per Mb", thousands(n), compact(d));
             let outer = R_VARIANTS + (d / max * (TRACK + 14.0)).max(2.0);
-            ring(&mut out, R_VARIANTS, outer, a, b, "fill=\"var(--s1)\"", &title);
+            ring(&mut out, R_VARIANTS, outer, a, b, "fill=\"var(--bar)\"", &title);
         }
     }
     let _ = write!(
@@ -101,7 +101,7 @@ pub fn circos(genomics: Option<&GenomicsSummary>, epigen: Option<&EpigenomicsSum
     );
     let mut key = String::from("<p class=\"key\">");
     if genomics.is_some() {
-        key.push_str("<i style=\"background:var(--s1)\"></i>Variants per Mb (outer ring, height) ");
+        key.push_str("<i style=\"background:var(--bar)\"></i>Variants per Mb (outer ring, height) ");
     }
     if epigen.is_some() {
         key.push_str("<i style=\"background:var(--s2)\"></i>Mean methylation (middle ring, strength)");

@@ -185,7 +185,7 @@ pub struct OutputConfig {
     pub report_title: String,
     /// Add per-gene and per-variant tables to the JSON output (`raw_data`).
     pub include_raw_data: bool,
-    /// Colour scheme of the HTML report: "dark" (default) or "light".
+    /// Colours of the HTML report: "auto" (default) follows the reader's system; "light" or "dark".
     pub color_scheme: ColorScheme,
     /// Maximum insights to show in TUI panel.
     pub max_tui_insights: usize,
@@ -194,6 +194,7 @@ pub struct OutputConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorScheme {
+    Auto,
     Dark,
     Light,
 }
@@ -289,7 +290,7 @@ impl Default for OutputConfig {
         Self {
             report_title: "Multiomics Report".into(),
             include_raw_data: false,
-            color_scheme: ColorScheme::Dark,
+            color_scheme: ColorScheme::Auto,
             max_tui_insights: 12,
         }
     }

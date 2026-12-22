@@ -190,12 +190,12 @@ class MultiqcModule(BaseMultiqcModule):
         parts = []
         for sample, data in self._part("multiomics_integration").items():
             items = "".join(
-                f'<li style="border-left:4px solid {_LEVELS.get(i["level"], "#6c757d")};padding:4px 8px;margin:4px 0">'
-                f"<strong>{html.escape(i['level'])}</strong> {html.escape(i['message'])}</li>"
+                f'<tr><td><strong style="color:{_LEVELS.get(i["level"], "#6c757d")}">{html.escape(i["level"])}</strong></td>'
+                f"<td>{html.escape(i['message'])}</td></tr>"
                 for i in data.get("insights", [])
             )
             if items:
-                parts.append(f'<h4>{html.escape(sample)}</h4><ul style="list-style:none;padding:0">{items}</ul>')
+                parts.append(f'<h4>{html.escape(sample)}</h4><table class="table table-sm">{items}</table>')
         if parts:
             self.add_section(
                 name="Findings",

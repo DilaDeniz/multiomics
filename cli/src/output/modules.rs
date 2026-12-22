@@ -97,7 +97,7 @@ fn somatic(s: &SomaticReport) -> String {
         let data: Vec<_> = ["C>A", "C>G", "C>T", "T>A", "T>C", "T>G"]
             .map(|k| (k.to_string(), m.mutation_spectrum.get(k).copied().unwrap_or(0) as f64))
             .to_vec();
-        body += &columns("Substitution types", &data, 0, "", None);
+        body += &columns("Substitution types", &data, "", None);
         let rows: Vec<_> = s
             .calls
             .iter()
@@ -134,7 +134,7 @@ fn cnv(c: &CnvSummary) -> String {
     let data: Vec<_> =
         by_chrom(&c.per_chrom).into_iter().map(|(k, s)| (k.to_string(), s.mean_copy_number)).collect();
     let mut body = cards(&[card("Copy number", &stats)]);
-    body += &columns("Mean copy number by chromosome", &data, 0, "", None);
+    body += &columns("Mean copy number by chromosome", &data, "", None);
     let row = |r: &CnvRecord| {
         vec![
             esc(r.gene.as_deref().unwrap_or("")),
@@ -176,7 +176,7 @@ fn atac(a: &atacseq_core::AtacSummary) -> String {
         })
         .collect();
     let body = cards(&[card("ATAC-seq", &stats)])
-        + &columns("Peaks by chromosome", &data, 0, "", None)
+        + &columns("Peaks by chromosome", &data, "", None)
         + &table(&["Strongest peaks", "Name", "Signal", "−log10 q"], &rows);
     section("Open chromatin", &body)
 }
@@ -284,7 +284,7 @@ fn quant(q: &QuantSummary) -> String {
     ];
     let top: Vec<_> = q.top_genes.iter().map(|(g, n)| (g.clone(), *n as f64)).collect();
     let body = cards(&[card("Read counting", &stats)])
-        + &ranked("Genes with the most fragments", &top, 0, "")
+        + &ranked("Genes with the most fragments", &top, "")
         + "<p class=\"dim\">All genes are in gene_counts.tsv.</p>";
     section("Gene quantification", &body)
 }

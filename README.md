@@ -30,11 +30,11 @@ A fast, parallel multi-omics analysis CLI written in Rust. Feed it any subset of
 
 | Module | Input | What it computes |
 |---|---|---|
-| **Genomics** | VCF | Ti/Tv ratio, variants per chromosome, allele-fraction histogram, high-impact genes (SnpEff/VEP annotation), unique positions |
+| **Genomics** | VCF | Ti/Tv ratio, variants per chromosome, allele-fraction histogram, high-impact genes (SnpEff/VEP annotation), unique positions, heterozygous/homozygous ratio, sex chromosomes |
 | **Transcriptomics** | TSV (genes × samples) | Expressed genes, sample PCA, differential expression: Welch t-test on log₂ TPM, or a DESeq2-style negative-binomial test with `--raw-counts` |
 | **Epigenomics** | bedGraph, BED6, Bismark `.cov`, bedMethyl | Global and per-chromosome methylation, hyper/hypomethylated regions, CpG islands, Horvath clock |
 | **Proteomics** | mzML + FASTA | Database search, PSM/peptide/protein counts at a chosen FDR, phosphopeptides |
-| **Single-cell RNA** | 10x MEX directory | QC, pooled size factors, variable genes, Leiden clustering, UMAP, marker genes |
+| **Single-cell RNA** | 10x MEX directory | QC, doublet detection, pooled size factors, variable genes, Leiden clustering, UMAP, marker genes |
 | **ATAC-seq** | narrowPeak | Peak count, signal, open chromatin per chromosome |
 | **CNV** | VCF with copy-number calls | Ploidy, altered genome fraction, strong changes per gene |
 | **Somatic calling** | tumor + normal BAM | SNVs with tumor and normal log-odds scores, written as VCF |
@@ -48,7 +48,7 @@ These assume **somatic** calls. A germline VCF is recognised by its variant coun
 
 | Analysis | What it does |
 |---|---|
-| **Tumor mutational burden** | Variants per Mb; territory detected (WGS 2800 Mb, WES 35 Mb) or set with `--tmb-genome-mb`. TMB-H from 10 per Mb |
+| **Tumor mutational burden** | Variants per Mb; territory from `--regions`, set with `--tmb-genome-mb`, or detected (WGS 2800 Mb, WES 35 Mb). TMB-H from 10 per Mb |
 | **Microsatellite instability** | With `--reference`: indels in simple repeats per Mb (MSIseq rule). Without: a heuristic on homopolymer indels |
 | **Mutational signatures** | With `--reference`: 96-channel spectrum fitted to COSMIC v3.3 by non-negative least squares. Without: the six substitution types only |
 | **HRD** | Indel size spectrum, plus microhomology at deletions with `--reference` |
@@ -57,6 +57,14 @@ These assume **somatic** calls. A germline VCF is recognised by its variant coun
 | **Tumor purity** | From the allele-fraction mode, cross-checked with methylation |
 | **Polygenic scores** | Any scoring file of the [PGS Catalog](https://www.pgscatalog.org) with `--prs-scores`; genome build and alleles are checked |
 | **Immune evasion** | Heuristic on checkpoint-gene and B2M expression; not clinically validated |
+
+### Comparison of two samples
+
+| Analysis | What it does |
+|---|---|
+| **Differentially methylated regions** | Moderated paired t-test in windows of 1000 bp, Benjamini-Hochberg correction, adjacent windows joined. With one sample per group, the p-values describe how consistent a change is along the region, not how it varies between individuals |
+| **Same donor or not** | Agreement of the genotypes at shared autosomal SNVs: at least 90 % means the same person, at most 75 % different people. Needs germline genotypes in both files |
+| **Variants, expression, open chromatin** | What is found in one sample only |
 
 ### Integration
 
@@ -130,13 +138,13 @@ multiomics \
   --json \
   --output ./results
 
-# Cancer sample with WES TMB and reference-guided HRD
+# Cancer exome: only variants in the target regions, whose size sets the TMB
 multiomics \
   --genomics tumor.vcf \
   --transcriptomics rna.tsv \
   --epigenomics wgbs.bed \
   --reference GRCh38.fasta \
-  --tmb-genome-mb 35 \
+  --regions exome_targets.bed \
   --output ./cancer_results
 
 # Somatic calls from a tumor/normal pair
@@ -151,9 +159,17 @@ multiomics \
   --prs-scores PGS000001_hmPOS_GRCh38.txt.gz \
   --output ./prs
 
-# Single-cell RNA
+# Methylation of a tumor against its normal: regions in dmrs.tsv
+multiomics \
+  --epigenomics tumor.bismark.cov.gz \
+  --compare-epigenomics normal.bismark.cov.gz \
+  --preset cancer \
+  --output ./dmrs
+
+# Single-cell RNA without doublets
 multiomics \
   --scrna /path/to/10x_mex_dir \
+  --remove-doublets \
   --output ./sc_results
 
 # Proteomics database search at 1% FDR
@@ -207,6 +223,7 @@ All text inputs may be gzip- or bgzip-compressed.
 | `--genomics` | VCF 4.x. Records with a failing FILTER are left out unless `--include-filtered` is given; gVCF reference blocks and homozygous-reference genotypes are never counted. Genes and impact come from `ANN` (SnpEff) or `CSQ` (VEP). |
 | `--transcriptomics` | Tab-separated matrix: first row = sample names, first column = gene symbol, values = TPM (or raw counts with `--raw-counts`). Log-transformed matrices are rejected. |
 | `--epigenomics` | bedGraph (percent or fraction), BED5/BED6 with a 0–1000 score, Bismark `.cov`, or ENCODE bedMethyl / `modkit pileup`. The layout is detected. For gene-level integration, put gene symbols in the BED name column. |
+| `--regions` | BED with the target regions, on the same assembly as the VCF. Also applied to `--compare-genomics`, not to `--prs-scores`. |
 | `--reference` | FASTA of the assembly the variants were called on. |
 | `--prs-scores` | PGS Catalog scoring file, preferably the harmonised one. May be repeated. |
 | `--atac` | ENCODE narrowPeak (BED6+4). |
@@ -233,7 +250,8 @@ All files are written to `--output` (default: `./multiomics_out`).
 | `differential_expression.tsv` | Fold change and p-values of all tested genes. |
 | `somatic.vcf` | Somatic calls and filtered candidates from `--tumor-bam`. |
 | `gene_counts.tsv` | Fragments per gene from `--bam`. |
-| `single_cells.tsv` | Cluster and UMAP coordinates of each cell from `--scrna`. |
+| `single_cells.tsv` | Cluster, UMAP coordinates and doublet score of each cell from `--scrna`. |
+| `dmrs.tsv` | Differentially methylated regions from `--compare-epigenomics`, with BED coordinates. |
 | `psms.tsv` | Peptide-spectrum matches from `--proteomics`. |
 | `multiomics.log` | Log of the run, when the terminal dashboard is shown. |
 
@@ -250,6 +268,7 @@ If an analysis fails, the others still run and the report is written; the failur
 | `--genomics FILE` | VCF for variant analysis |
 | `--sample NAME` | VCF sample column (default: the tumor sample, else the first) |
 | `--include-filtered` | Also use variants that fail FILTER |
+| `--regions FILE` | BED with the target regions of an exome or panel |
 | `--prs-scores FILE` | PGS Catalog scoring file; may be repeated |
 | `--transcriptomics FILE` | Expression matrix TSV |
 | `--epigenomics FILE` | Methylation file |
@@ -286,7 +305,7 @@ If an analysis fails, the others still run and the report is written; the failur
 
 | Flag | Default | Description |
 |---|---|---|
-| `--tmb-genome-mb N` | auto | Effective genome size in Mb for TMB. Auto-detected: WGS ≈ 2800, WES ≈ 35. |
+| `--tmb-genome-mb N` | auto | Effective genome size in Mb for TMB. Taken from `--regions` if given, else detected: WGS ≈ 2800, WES ≈ 35. |
 
 ### Differential expression
 
@@ -313,6 +332,8 @@ Each needs the matching primary input.
 |---|---|---|
 | `--leiden-resolution N` | `1.0` | Higher values give more clusters |
 | `--umap-neighbors N` | `15` | Number of UMAP neighbours |
+| `--remove-doublets` | off | Leave predicted doublets out of the clustering |
+| `--doublet-rate N` | 0.008 per 1000 cells | Expected fraction of doublets |
 | `--no-umap` | off | Skip UMAP embedding (clustering still runs) |
 
 ### Output and performance
@@ -465,6 +486,8 @@ When compiled with `--features gpu`, UMAP uses a WebGPU compute shader for the k
 | Somatic calling | Cibulskis et al. 2013 (MuTect, Nature Biotechnology) |
 | Polygenic scores | Lambert et al. 2021 (PGS Catalog, Nature Genetics) |
 | Single-cell size factors | Lun et al. 2016 (scran, Genome Biology) |
+| Doublets | Wolock et al. 2019 (Scrublet, Cell Systems); Germain et al. 2021 (scDblFinder, F1000Research) |
+| Moderated t-test | Smyth 2004 (limma, Statistical Applications in Genetics and Molecular Biology) |
 | Leiden clustering | Traag et al. 2019 (Scientific Reports) |
 | UMAP | McInnes et al. 2018 (arXiv:1802.03426) |
 | Read counting | Anders et al. 2015 (HTSeq, Bioinformatics) |

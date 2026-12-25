@@ -6,6 +6,8 @@ pub mod cosmic;
 pub mod cosmic_ref;
 pub mod prs;
 pub mod reference;
+pub mod regions;
+pub mod sample_qc;
 pub mod cnv_coverage;
 pub mod fastq;
 pub mod types;
@@ -24,6 +26,8 @@ pub use cnv_coverage::{
 pub use fastq::{parse_fastq, FastqSummary};
 pub use prs::{score_vcf, PrsResult, ScoringFile};
 pub use reference::load_reference;
+pub use regions::Regions;
+pub use sample_qc::{genotype_concordance, DonorMatch, GenotypeConcordance, SampleQc, SexChromosomes};
 pub use types::{ChromDensity, GenomicsOptions, GenomicsSummary, Impact, TiTvClass, VariantRecord};
 pub use vcf::{parse_vcf, parse_vcf_with, ParsedVcf, VcfOptions};
 
@@ -69,7 +73,11 @@ pub fn analyze_vcf_with(
     opts: &GenomicsOptions,
     progress_tx: Option<&Sender<ProgressEvent>>,
 ) -> Result<GenomicsSummary> {
-    let parsed = parse_vcf_with(path, &opts.vcf)?;
+    let mut parsed = parse_vcf_with(path, &opts.vcf)?;
+    let n_parsed = parsed.records.len();
+    if let Some(regions) = &opts.regions {
+        parsed.records.retain(|v| regions.overlaps(&v.chrom, v.pos, v.ref_allele.len()));
+    }
     let mut summary = parallel_fold_with(
         &parsed.records,
         "genomics",
@@ -80,5 +88,7 @@ pub fn analyze_vcf_with(
     summary.n_filtered = parsed.n_filtered;
     summary.n_non_variant = parsed.n_non_variant;
     summary.sample = parsed.sample;
+    summary.n_off_target = (n_parsed - parsed.records.len()) as u64;
+    summary.target_bp = opts.regions.as_ref().map(|r| r.total_bp());
     Ok(summary)
 }

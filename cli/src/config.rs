@@ -222,6 +222,12 @@ pub struct CompareConfig {
     pub variant_fc_threshold: f64,
     /// Methylation difference (absolute) to flag as differentially methylated.
     pub delta_meth_threshold: f64,
+    /// Width in bases of the windows tested for differential methylation.
+    pub dmr_window_bp: u64,
+    /// Cytosines measured in both samples that such a window needs.
+    pub dmr_min_sites: usize,
+    /// Largest adjusted p-value of a differentially methylated region.
+    pub dmr_max_padj: f64,
 }
 
 impl Default for GenomicsConfig {
@@ -313,6 +319,9 @@ impl Default for CompareConfig {
             control_label: "control".into(),
             variant_fc_threshold: 1.5,
             delta_meth_threshold: 15.0,
+            dmr_window_bp: 1000,
+            dmr_min_sites: 5,
+            dmr_max_padj: 0.05,
         }
     }
 }

@@ -2,6 +2,20 @@
 
 use crate::de::ClusterMarker;
 
+/// Outcome of the doublet detection.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoubletSummary {
+    pub n_doublets: usize,
+    /// Whether the called cells were left out of the clustering.
+    pub removed: bool,
+    pub expected_rate: f64,
+    /// Absent when the simulated doublets do not separate from the cells; no
+    /// cell is called then.
+    pub threshold: Option<f32>,
+    /// Fraction of simulated doublets that can be recognised.
+    pub detectable_fraction: f64,
+}
+
 /// High-level summary produced by [`crate::run_scrna_pipeline`].
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SingleCellSummary {
@@ -23,9 +37,17 @@ pub struct SingleCellSummary {
     pub cluster_sizes: Vec<usize>,
     /// Up to three up-regulated marker genes per cluster.
     pub top_markers: Vec<ClusterMarker>,
-    /// Barcode and cluster of every cell that passed QC, in file order.
+    /// Absent below 100 cells or when switched off.
+    pub doublets: Option<DoubletSummary>,
+    /// Barcode and cluster of every analysed cell, in file order.
     #[serde(skip)]
     pub barcodes: Vec<String>,
+    /// Doublet score and call of the same cells.
+    #[serde(skip)]
+    pub doublet_calls: Option<Vec<(f32, bool)>>,
+    /// Barcode and score of the doublets that were removed.
+    #[serde(skip)]
+    pub removed_doublets: Vec<(String, f32)>,
     #[serde(skip)]
     pub clusters: Vec<u32>,
     /// Two-dimensional UMAP coordinates of the same cells.
@@ -44,6 +66,10 @@ pub struct ScrnaOptions {
     pub umap_neighbors: Option<usize>,
     /// Use the GPU for UMAP when the `gpu` feature is compiled in.
     pub use_gpu: bool,
+    /// Doublet detection; `None` skips it.
+    pub doublets: Option<crate::doublets::DoubletOptions>,
+    /// Leave the called doublets out of the clustering.
+    pub remove_doublets: bool,
 }
 
 impl Default for ScrnaOptions {
@@ -55,6 +81,8 @@ impl Default for ScrnaOptions {
             leiden_resolution: 1.0,
             umap_neighbors: Some(15),
             use_gpu: true,
+            doublets: Some(Default::default()),
+            remove_doublets: false,
         }
     }
 }

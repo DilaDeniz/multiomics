@@ -9,8 +9,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use biomics_core::normalize_chrom;
-use epigenomics_core::EpigenomicsSummary;
-use genomics_core::GenomicsSummary;
+use epigenomics_core::{find_dmrs, parse_bed, DmrOptions, DmrSummary, EpigenomicsSummary, SiteMethylation};
+use genomics_core::{genotype_concordance, DonorMatch, GenomicsSummary, GenotypeConcordance};
 use transcriptomics_core::TranscriptomicsSummary;
 
 use crate::args::Cli;
@@ -43,6 +43,9 @@ pub struct GenomicsComparison {
     /// Genes with a high-confidence variant that the control lacks.
     pub case_only_genes: Vec<String>,
     pub per_chrom: Vec<ChromVariantDelta>,
+    /// Whether both files come from one person. Absent without germline
+    /// genotypes or with too few shared sites.
+    pub genotypes: Option<GenotypeConcordance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,8 @@ pub struct EpigenomicsComparison {
     /// Chromosomes present in both files, largest difference first.
     pub per_chrom: Vec<ChromMethDelta>,
     pub differentially_methylated_chroms: Vec<String>,
+    /// Differentially methylated regions; the list itself is in `dmrs.tsv`.
+    pub dmrs: Option<DmrSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +115,7 @@ pub fn run_comparison(cli: &Cli, cfg: &Config, case: &Results) -> Result<Compari
         ..Default::default()
     };
     if let (Some(case), Some(path)) = (&case.genomics, &cli.compare_genomics) {
-        let mut opts = runner::genomics_options(cli, cfg);
+        let mut opts = runner::genomics_options(cli, cfg)?;
         opts.vcf.sample = None; // names a column of the case file
         out.genomics = Some(diff_genomics(case, &genomics_core::analyze_vcf_with(path, &opts, None)?));
     }
@@ -120,10 +125,24 @@ pub fn run_comparison(cli: &Cli, cfg: &Config, case: &Results) -> Result<Compari
         let control = transcriptomics_core::analyze_tsv_with(path, &opts, None)?;
         out.transcriptomics = Some(diff_transcriptomics(case, &control, opts.expressed_tpm));
     }
-    if let (Some(case), Some(path)) = (&case.epigenomics, &cli.compare_epigenomics) {
-        let opts = runner::epigenomics_options(cli, cfg);
-        let control = epigenomics_core::analyze_bed_with(path, &opts, None)?;
-        out.epigenomics = Some(diff_epigenomics(case, &control, cfg.compare.delta_meth_threshold));
+    if let (Some(case), Some(path), Some(case_path)) =
+        (&case.epigenomics, &cli.compare_epigenomics, &cli.epigenomics)
+    {
+        // Only the compact form of one file is held while the other is read.
+        let control = parse_bed(path)?;
+        let summary = epigenomics_core::analyze_records(&control, &runner::epigenomics_options(cli, cfg), None)?;
+        let control = SiteMethylation::from_records(&control);
+        let sites = SiteMethylation::from_records(&parse_bed(case_path)?);
+        let c = &cfg.compare;
+        let opts = DmrOptions {
+            window_bp: c.dmr_window_bp,
+            min_sites: c.dmr_min_sites,
+            min_delta: c.delta_meth_threshold,
+            max_padj: c.dmr_max_padj,
+        };
+        let mut e = diff_epigenomics(case, &summary, c.delta_meth_threshold);
+        e.dmrs = Some(find_dmrs(&sites, &control, &opts));
+        out.epigenomics = Some(e);
     }
     #[cfg(feature = "atac")]
     if let (Some(case), Some(path)) = (&case.atac, &cli.compare_atac) {
@@ -196,6 +215,7 @@ fn diff_genomics(case: &GenomicsSummary, control: &GenomicsSummary) -> GenomicsC
         control_only_variants: b.len() as u64 - shared,
         case_only_genes,
         per_chrom,
+        genotypes: genotype_concordance(&case.all_variants, &control.all_variants),
     }
 }
 
@@ -267,6 +287,7 @@ fn diff_epigenomics(
             .map(|d| d.chrom.clone())
             .collect(),
         per_chrom,
+        dmrs: None,
     }
 }
 
@@ -288,6 +309,20 @@ fn derive_insights(c: &ComparisonSummary, cfg: &CompareConfig) -> Vec<String> {
                 out.push(format!("{case} has fewer variants than {control} (ratio {r:.2})."))
             }
             _ => {}
+        }
+        if let Some(c) = &g.genotypes {
+            let agree = format!("{:.1}% of the genotypes at {} shared sites agree", c.concordance * 100.0, c.shared_sites);
+            out.push(match c.donors {
+                DonorMatch::Same => format!("{case} and {control} come from the same person: {agree}."),
+                DonorMatch::Different => format!(
+                    "{case} and {control} come from different people: only {agree}. \
+                     If they should be a matched pair, check for a sample swap."
+                ),
+                DonorMatch::Unclear => format!(
+                    "It is unclear whether {case} and {control} come from the same person: {agree}. \
+                     Relatives, contamination or loss of heterozygosity can cause this."
+                ),
+            });
         }
         if g.case_only_variants > 0 {
             let genes = match g.case_only_genes.as_slice() {
@@ -324,6 +359,19 @@ fn derive_insights(c: &ComparisonSummary, cfg: &CompareConfig) -> Vec<String> {
                 e.differentially_methylated_chroms.len(),
                 cfg.delta_meth_threshold,
                 first(&e.differentially_methylated_chroms)
+            ));
+        }
+        if let Some(d) = e.dmrs.as_ref().filter(|d| !d.regions.is_empty()) {
+            let mut genes: Vec<String> = Vec::new();
+            for g in d.regions.iter().flat_map(|r| &r.genes) {
+                if !genes.contains(g) && genes.len() < 4 {
+                    genes.push(g.clone());
+                }
+            }
+            let genes = if genes.is_empty() { String::new() } else { format!(" (for example in {})", first(&genes)) };
+            out.push(format!(
+                "{} regions gain and {} lose methylation in {case}{genes}.",
+                d.n_hyper, d.n_hypo
             ));
         }
     }

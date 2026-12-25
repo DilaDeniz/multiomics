@@ -92,6 +92,8 @@ impl VariantRecord {
 #[derive(Debug, Clone)]
 pub struct GenomicsOptions {
     pub vcf: crate::vcf::VcfOptions,
+    /// Leave out variants outside these regions.
+    pub regions: Option<std::sync::Arc<crate::regions::Regions>>,
     /// QUAL above which a variant counts as high-confidence.
     pub high_impact_qual: f64,
     /// Allele fractions below this are left out of the histogram.
@@ -106,6 +108,7 @@ impl Default for GenomicsOptions {
     fn default() -> Self {
         Self {
             vcf: Default::default(),
+            regions: None,
             high_impact_qual: 30.0,
             min_af: 0.0,
             max_high_impact: 10_000,
@@ -185,4 +188,13 @@ pub struct GenomicsSummary {
     /// Sample column that was analysed.
     #[serde(default)]
     pub sample: Option<String>,
+    /// Variants left out because they lie outside the target regions.
+    #[serde(default)]
+    pub n_off_target: u64,
+    /// Size of the target regions, when they were given.
+    #[serde(default)]
+    pub target_bp: Option<u64>,
+    /// Zygosity and sex chromosomes; absent without genotypes.
+    #[serde(default)]
+    pub sample_qc: Option<crate::sample_qc::SampleQc>,
 }

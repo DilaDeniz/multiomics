@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Differentially methylated regions when `--compare-epigenomics` is given, in the report and in `dmrs.tsv`. The settings are `dmr_window_bp`, `dmr_min_sites` and `dmr_max_padj` in the `[compare]` section of the configuration file.
+- Doublet detection for single cells: score and call per cell in `single_cells.tsv`. `--remove-doublets` leaves the called cells out of the clustering, `--doublet-rate` sets the expected fraction.
+- `--regions` takes the target BED file of an exome or panel. Variants outside are left out, and TMB and MSI use the size of the regions.
+- Heterozygous/homozygous ratio, insertions and deletions, and the sex chromosomes suggested by the genotypes.
+- `--compare-genomics` reports whether both files come from the same person.
+
+### Changed
+
+- The library function `scrna_core::detect_doublets` takes raw counts. The old version added logarithms of counts and was not used by the program.
+
 ## 0.2.0
 
 Results of 0.1.0 should be recomputed: several of its analyses were wrong.

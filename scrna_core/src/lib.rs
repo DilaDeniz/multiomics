@@ -31,7 +31,7 @@ pub use cellcomm::{
 };
 pub use clustering::leiden_cluster;
 pub use de::{find_cluster_markers, ClusterMarker};
-pub use doublets::{detect_doublets, DoubletScores};
+pub use doublets::{detect_doublets, DoubletOptions, DoubletScores};
 pub use graph::{build_knn_graph, KnnGraph};
 pub use harmony::{harmony_integrate, HarmonyResult};
 pub use hvg::select_hvg;
@@ -44,7 +44,7 @@ pub use spatial::{
     find_spatially_variable_genes, load_visium_dir, morans_i, parse_spot_matrix,
     parse_visium_positions, run_spatial_analysis, SpatialResult, SpatiallyVariableGene, Spot,
 };
-pub use types::{ScrnaOptions, SingleCellSummary};
+pub use types::{DoubletSummary, ScrnaOptions, SingleCellSummary};
 pub use umap::{compute_fuzzy_graph, compute_fuzzy_graph_from_knn, run_umap, run_umap_from_graph, umap_from_pca, UmapResult};
 pub use umap_gpu::run_umap_gpu;
 pub use velocity::{compute_rna_velocity, velocity_graph, GeneVelocity, VelocityResult};
@@ -67,6 +67,7 @@ pub fn run_scrna_pipeline(
         leiden_resolution,
         umap_neighbors: None,
         use_gpu: false,
+        ..Default::default()
     };
     run_scrna_pipeline_with(mex_dir, &opts)
 }
@@ -74,7 +75,7 @@ pub fn run_scrna_pipeline(
 /// Run the full scRNA-seq analysis pipeline on a 10x MEX directory.
 ///
 /// Steps: parse → QC filter → scran normalization → HVG selection →
-/// truncated PCA → KNN graph → Leiden clustering → Wilcoxon markers → UMAP.
+/// doublet detection → truncated PCA → KNN graph → Leiden clustering → Wilcoxon markers → UMAP.
 pub fn run_scrna_pipeline_with(
     mex_dir: &std::path::Path,
     opts: &ScrnaOptions,
@@ -85,15 +86,37 @@ pub fn run_scrna_pipeline_with(
     default_qc_filter(&mut qc);
     // A barcode without counts cannot be normalised.
     qc.iter_mut().filter(|c| c.total_counts == 0).for_each(|c| c.pass = false);
-    let cells = filter_cells(&raw, &qc);
-    log::info!("{} of {} cells pass QC", cells.n_cols, raw.n_cols);
-    anyhow::ensure!(cells.n_cols >= 3, "only {} cells pass QC; at least 3 are needed", cells.n_cols);
+    let mut cells = filter_cells(&raw, &qc);
+    let n_cells_after_qc = cells.n_cols;
+    log::info!("{n_cells_after_qc} of {} cells pass QC", raw.n_cols);
+    let (mut norm, mut hvg) = normalize_and_select(&cells, opts.n_hvg)?;
 
-    let size_factors = scran_size_factors(&cells, &[21, 41, 61, 81, 101])?;
-    let norm = log_normalize(&cells, &size_factors)?;
+    let found = opts.doublets.as_ref().and_then(|o| detect_doublets(&cells, &hvg, o));
+    let doublets = found.as_ref().map(|d| DoubletSummary {
+        n_doublets: d.is_doublet.iter().filter(|x| **x).count(),
+        removed: opts.remove_doublets,
+        expected_rate: d.expected_rate,
+        threshold: d.threshold,
+        detectable_fraction: d.detectable_fraction,
+    });
+    let mut doublet_calls: Option<Vec<(f32, bool)>> =
+        found.map(|d| d.scores.into_iter().zip(d.is_doublet).collect());
+    let mut removed_doublets = Vec::new();
+    if let (true, Some(calls)) = (opts.remove_doublets, &mut doublet_calls) {
+        // The calls are in the order of the cells that passed QC.
+        for (cell, call) in qc.iter_mut().filter(|c| c.pass).zip(calls.iter()) {
+            cell.pass = !call.1;
+        }
+        let called = cells.barcodes.iter().zip(calls.iter()).filter(|(_, c)| c.1);
+        removed_doublets = called.map(|(b, c)| (b.clone(), c.0)).collect();
+        calls.retain(|c| !c.1);
+        if !removed_doublets.is_empty() {
+            log::info!("{} doublets removed", removed_doublets.len());
+            cells = filter_cells(&raw, &qc);
+            (norm, hvg) = normalize_and_select(&cells, opts.n_hvg)?;
+        }
+    }
 
-    let hvg = select_hvg(&norm, opts.n_hvg);
-    anyhow::ensure!(!hvg.is_empty(), "no gene varies between the cells");
     let hvg_matrix = select_columns(&norm, &hvg);
     let embedding = truncated_pca(&hvg_matrix, opts.n_pca);
     let knn = build_knn_graph(&embedding, opts.n_neighbors);
@@ -135,7 +158,7 @@ pub fn run_scrna_pipeline_with(
     let passing = || qc.iter().filter(|c| c.pass);
     Ok(SingleCellSummary {
         n_cells_raw: raw.n_cols,
-        n_cells_after_qc: cells.n_cols,
+        n_cells_after_qc,
         n_genes: raw.n_rows,
         n_hvg: hvg.len(),
         n_clusters,
@@ -145,10 +168,23 @@ pub fn run_scrna_pipeline_with(
         ),
         cluster_sizes,
         top_markers: markers,
+        doublets,
+        doublet_calls,
+        removed_doublets,
         barcodes: cells.barcodes,
         clusters,
         umap,
     })
+}
+
+/// Log-normalised `[n_cells, n_genes]` matrix and its variable genes.
+fn normalize_and_select(cells: &CsrMatrix, n_hvg: usize) -> Result<(Array2<f32>, Vec<usize>)> {
+    anyhow::ensure!(cells.n_cols >= 3, "only {} cells are left; at least 3 are needed", cells.n_cols);
+    let size_factors = scran_size_factors(cells, &[21, 41, 61, 81, 101])?;
+    let norm = log_normalize(cells, &size_factors)?;
+    let hvg = select_hvg(&norm, n_hvg);
+    anyhow::ensure!(!hvg.is_empty(), "no gene varies between the cells");
+    Ok((norm, hvg))
 }
 
 /// Extract a column subset from a `[n_rows, n_cols]` matrix.

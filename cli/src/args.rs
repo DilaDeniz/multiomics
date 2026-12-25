@@ -28,6 +28,11 @@ pub struct Cli {
     #[arg(long, default_value_t = false)]
     pub include_filtered: bool,
 
+    /// BED file with the target regions of an exome or panel: variants outside are
+    /// left out, and the size of the regions is used for TMB
+    #[arg(long, value_name = "FILE")]
+    pub regions: Option<PathBuf>,
+
     /// PGS Catalog scoring file for a polygenic score; may be repeated
     #[arg(long, value_name = "FILE")]
     pub prs_scores: Vec<PathBuf>,
@@ -109,6 +114,14 @@ pub struct Cli {
     /// Number of UMAP neighbors (default: 15)
     #[arg(long, default_value_t = 15usize)]
     pub umap_neighbors: usize,
+
+    /// Leave predicted doublets (two cells in one droplet) out of the clustering
+    #[arg(long, default_value_t = false)]
+    pub remove_doublets: bool,
+
+    /// Expected fraction of doublets (default: 0.008 per 1000 cells)
+    #[arg(long, value_name = "FRACTION")]
+    pub doublet_rate: Option<f64>,
 
     // ── Gene quantification ───────────────────────────────────────────────────
     /// BAM file for gene quantification (requires --gtf)
@@ -257,7 +270,7 @@ impl Cli {
         for (flag, path) in self.input_files() {
             anyhow::ensure!(path.exists(), "Input for {flag} not found: '{}'", path.display());
         }
-        for (flag, path) in [("--reference", &self.reference), ("--gmt", &self.gmt)] {
+        for (flag, path) in [("--reference", &self.reference), ("--gmt", &self.gmt), ("--regions", &self.regions)] {
             if let Some(p) = path {
                 anyhow::ensure!(p.exists(), "Input for {flag} not found: '{}'", p.display());
             }
@@ -267,6 +280,7 @@ impl Cli {
                 (self.sample.is_some(), "--sample"),
                 (!self.prs_scores.is_empty(), "--prs-scores"),
                 (self.reference.is_some(), "--reference"),
+                (self.regions.is_some(), "--regions"),
             ] {
                 anyhow::ensure!(!given, "{flag} needs --genomics");
             }
@@ -274,6 +288,14 @@ impl Cli {
         anyhow::ensure!(
             self.chronological_age.is_none() || self.epigenomics.is_some(),
             "--chronological-age needs --epigenomics"
+        );
+        anyhow::ensure!(
+            self.scrna.is_some() || (!self.remove_doublets && self.doublet_rate.is_none()),
+            "--remove-doublets and --doublet-rate need --scrna"
+        );
+        anyhow::ensure!(
+            self.doublet_rate.is_none_or(|r| r > 0.0 && r <= 0.5),
+            "--doublet-rate must be above 0 and at most 0.5"
         );
         anyhow::ensure!(self.tmb_genome_mb.is_none_or(|mb| mb > 0.0), "--tmb-genome-mb must be positive");
         Ok(())
@@ -336,6 +358,10 @@ mod tests {
             "--transcriptomics F --prs-scores F",
             "--transcriptomics F --control-samples a",
             "--compare-genomics F",
+            "--transcriptomics F --regions F",
+            "--genomics F --regions /nope.bed",
+            "--genomics F --remove-doublets",
+            "--scrna F --doublet-rate 8",
         ] {
             assert!(check(&bad.replace('F', f)).is_err(), "{bad}");
         }

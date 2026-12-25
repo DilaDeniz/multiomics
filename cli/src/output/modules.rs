@@ -1,5 +1,6 @@
 //! Report sections of the optional modules.
 
+use epigenomics_core::DmrSummary;
 use genomics_core::{CnvRecord, CnvSummary, FastqSummary};
 use proteomics_core::ProteomicsSummary;
 use scrna_core::SingleCellSummary;
@@ -66,8 +67,14 @@ fn comparison(c: &ComparisonSummary) -> String {
         row("ATAC-seq peaks", thousands(a.case_peaks), thousands(a.control_peaks));
         row("Open chromatin (bp)", thousands(a.case_open_bp), thousands(a.control_open_bp));
     }
+    if let Some(d) = c.epigenomics.as_ref().and_then(|e| e.dmrs.as_ref()) {
+        row("Regions with more methylation", thousands(d.n_hyper), thousands(d.n_hypo));
+    }
     let mut body = table(&["", &c.case_label, &c.control_label], &rows);
     body += &c.insights.iter().map(|i| note("info", "Finding", i)).collect::<String>();
+    if let Some(d) = c.epigenomics.as_ref().and_then(|e| e.dmrs.as_ref()) {
+        body += &dmrs(d, c);
+    }
     let mut list = |title: String, genes: &[String]| {
         if !genes.is_empty() {
             let names: Vec<String> = genes.iter().take(60).map(|g| esc(g)).collect();
@@ -82,6 +89,47 @@ fn comparison(c: &ComparisonSummary) -> String {
         list(format!("Expressed in {control}, not in {case}"), &t.lost_genes);
     }
     section(&format!("{} against {}", c.case_label, c.control_label), &body)
+}
+
+fn dmrs(d: &DmrSummary, c: &ComparisonSummary) -> String {
+    let mut out = String::from("<h3>Differentially methylated regions</h3>");
+    let tested = format!(
+        "{} windows tested, {} cytosines measured in both samples.",
+        thousands(d.tested_windows),
+        thousands(d.shared_sites)
+    );
+    if d.regions.is_empty() {
+        return out + &format!("<p class=\"dim\">None found. {tested}</p>");
+    }
+    let rows: Vec<_> = d
+        .regions
+        .iter()
+        .take(25)
+        .map(|r| {
+            vec![
+                format!("{}:{}–{}", esc(&r.chrom), thousands(r.start + 1), thousands(r.end)),
+                r.n_sites.to_string(),
+                format!("{:.0}%", r.case_mean),
+                format!("{:.0}%", r.control_mean),
+                format!("{:+.0}", r.delta),
+                p_value(r.padj),
+                esc(&r.genes.join(", ")),
+            ]
+        })
+        .collect();
+    let mut headers = vec!["Region", "Sites", c.case_label.as_str(), c.control_label.as_str(), "Difference", "padj"];
+    let named = d.regions.iter().take(25).any(|r| !r.genes.is_empty());
+    let rows = if named {
+        headers.push("Genes");
+        rows
+    } else {
+        rows.into_iter().map(|r| r[..6].to_vec()).collect()
+    };
+    out += &table(&headers, &rows);
+    out + &format!(
+        "<p class=\"dim\">{tested} The p-values describe how consistent a change is along the region, not \
+         how it varies between individuals. All regions are in dmrs.tsv.</p>"
+    )
 }
 
 fn somatic(s: &SomaticReport) -> String {
@@ -182,14 +230,29 @@ fn atac(a: &atacseq_core::AtacSummary) -> String {
 }
 
 fn scrna(s: &SingleCellSummary) -> String {
-    let stats = [
+    let mut stats = vec![
         ("Cells", format!("{} of {} pass QC", thousands(s.n_cells_after_qc as u64), thousands(s.n_cells_raw as u64))),
         ("Median genes per cell", format!("{:.0}", s.median_genes_per_cell)),
         ("Median counts per cell", format!("{:.0}", s.median_counts_per_cell)),
         ("Variable genes used", thousands(s.n_hvg as u64)),
         ("Clusters", s.n_clusters.to_string()),
     ];
-    let mut body = cards(&[card("Single cells", &stats)]);
+    let mut notes = String::new();
+    if let Some(d) = &s.doublets {
+        if d.threshold.is_some() {
+            let share = d.n_doublets as f64 / s.n_cells_after_qc.max(1) as f64 * 100.0;
+            let what = if d.removed { "Doublets removed" } else { "Predicted doublets" };
+            stats.push((what, format!("{} ({share:.1}%)", thousands(d.n_doublets as u64))));
+            notes += &format!(
+                "<p class=\"dim\">About {:.0}% of all doublets can be recognised; those of two cells of the \
+                 same type cannot.</p>",
+                d.detectable_fraction * 100.0
+            );
+        } else {
+            notes += "<p class=\"dim\">Simulated doublets look like the cells themselves, so none were called.</p>";
+        }
+    }
+    let mut body = cards(&[card("Single cells", &stats)]) + &notes;
     if let Some(umap) = &s.umap {
         let step = umap.len().div_ceil(MAX_CELLS).max(1);
         let points: Vec<Point> = umap

@@ -20,20 +20,22 @@ use crate::compare::run_comparison;
 use crate::config::Config;
 use crate::context_detect::{DetectedAssay, DetectedSpecies, SampleContext};
 use crate::output::json::{
-    write_cells, write_diff_expr, write_gene_counts, write_json, write_psms, write_somatic_vcf,
+    write_cells, write_diff_expr, write_dmrs, write_gene_counts, write_json, write_psms, write_somatic_vcf,
 };
 use crate::output::write_html_report;
 use crate::results::{Results, SomaticReport};
 use crate::tui::app::{AppState, Phase, SharedState};
 
-pub fn genomics_options(cli: &Cli, cfg: &Config) -> GenomicsOptions {
-    GenomicsOptions {
+pub fn genomics_options(cli: &Cli, cfg: &Config) -> Result<GenomicsOptions> {
+    let regions = cli.regions.as_deref().map(genomics_core::Regions::read).transpose()?;
+    Ok(GenomicsOptions {
+        regions: regions.map(std::sync::Arc::new),
         vcf: VcfOptions { sample: cli.sample.clone(), include_filtered: cli.include_filtered },
         high_impact_qual: cfg.genomics.high_impact_qual,
         min_af: cfg.genomics.min_af,
         max_high_impact: cfg.genomics.max_high_impact,
         chunk_size: cfg.performance.chunk_size,
-    }
+    })
 }
 
 pub fn transcriptomics_options(cli: &Cli, cfg: &Config) -> TranscriptomicsOptions {
@@ -173,6 +175,9 @@ pub fn run_pipeline(
         let mut failures = std::mem::take(&mut r.failures);
         r.comparison = attempt("Comparison", &ui, &mut failures, || run_comparison(cli, cfg, &r));
         r.failures = failures;
+        if let Some(d) = r.comparison.as_ref().and_then(|c| c.epigenomics.as_ref()?.dmrs.as_ref()) {
+            write_dmrs(&d.regions, &cli.output)?;
+        }
         for i in r.comparison.iter().flat_map(|c| &c.insights) {
             ui.insight("INFO", i);
         }
@@ -211,7 +216,7 @@ fn run_primary(cli: &Cli, cfg: &Config, ui: &Display) -> Result<Primary> {
     );
     std::thread::scope(|s| {
         let g = s.spawn(|| {
-            let run = |p: &Path, tx: &_| genomics_core::analyze_vcf_with(p, &genomics_options(cli, cfg), Some(tx));
+            let run = |p: &Path, tx: &_| genomics_core::analyze_vcf_with(p, &genomics_options(cli, cfg)?, Some(tx));
             with_progress(vcf, ui, |s| &mut s.genomics, run)
         });
         let t = s.spawn(|| {
@@ -267,16 +272,24 @@ fn with_progress<T>(
 fn finish_genomics(g: &mut GenomicsSummary, cli: &Cli, ctx: &SampleContext) -> Vec<String> {
     let mut failures = Vec::new();
 
-    let (genome_mb, source) = match (cli.tmb_genome_mb, ctx.genomics_assay) {
-        (Some(mb), _) => (mb, "user-specified"),
-        (None, Some(DetectedAssay::WholeExomeSeq)) => (35.0, "WES (auto)"),
-        (None, Some(DetectedAssay::WholeGenomeSeq)) => (2800.0, "WGS (auto)"),
-        _ => (2800.0, "WGS (assumed; set --tmb-genome-mb for exomes and panels)"),
+    // The coordinates of the chrX check are human.
+    if matches!(ctx.species, DetectedSpecies::Mouse | DetectedSpecies::Plant) {
+        if let Some(qc) = &mut g.sample_qc {
+            qc.sex_chromosomes = None;
+        }
+    }
+
+    let (genome_mb, source) = match (cli.tmb_genome_mb, g.target_bp, ctx.genomics_assay) {
+        (Some(mb), ..) => (mb, "user-specified"),
+        (None, Some(bp), _) => (bp as f64 / 1e6, "target regions"),
+        (None, None, Some(DetectedAssay::WholeExomeSeq)) => (35.0, "WES (auto)"),
+        (None, None, Some(DetectedAssay::WholeGenomeSeq)) => (2800.0, "WGS (auto)"),
+        _ => (2800.0, "WGS (assumed; set --regions or --tmb-genome-mb for exomes and panels)"),
     };
     let tmb = compute_tmb(g.total_variants, genome_mb, source);
     let germline_like = tmb.is_germline_like();
     // The human genome size says nothing about other species.
-    if ctx.species != DetectedSpecies::Plant || cli.tmb_genome_mb.is_some() {
+    if ctx.species != DetectedSpecies::Plant || cli.tmb_genome_mb.is_some() || g.target_bp.is_some() {
         g.tmb = Some(tmb);
     }
 
@@ -407,6 +420,8 @@ fn run_optional_modules(cli: &Cli, cfg: &Config, ui: &Display, r: &mut Results) 
             leiden_resolution: cli.leiden_resolution,
             umap_neighbors: (!cli.no_umap).then_some(cli.umap_neighbors),
             use_gpu: !cli.no_gpu,
+            doublets: Some(scrna_core::DoubletOptions { expected_rate: cli.doublet_rate, ..Default::default() }),
+            remove_doublets: cli.remove_doublets,
             ..Default::default()
         };
         r.scrna = attempt("Single-cell analysis", ui, failures, || {

@@ -4,6 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use epigenomics_core::Dmr;
 use genomics_core::SomaticCall;
 use proteomics_core::types::Psm;
 use scrna_core::SingleCellSummary;
@@ -47,6 +48,9 @@ fn build_json(r: &Results, cfg: &Config, ctx: &SampleContext) -> Result<Value> {
             "total_variants": g.total_variants,
             "filtered_out": g.n_filtered,
             "non_variant_records": g.n_non_variant,
+            "off_target": g.n_off_target,
+            "target_bp": g.target_bp,
+            "sample_qc": g.sample_qc,
             "snp_count": g.snp_count,
             "indel_count": g.indel_count,
             "titv_ratio": g.titv_ratio,
@@ -211,16 +215,49 @@ pub fn write_diff_expr(de: &[DiffExprResult], dir: &Path) -> Result<()> {
     })
 }
 
-/// `single_cells.tsv`: cluster and UMAP position of every cell.
+/// `dmrs.tsv`: differentially methylated regions, 0-based and half-open as in BED.
+pub fn write_dmrs(dmrs: &[Dmr], dir: &Path) -> Result<()> {
+    write_table(dir, "dmrs.tsv", |out| {
+        writeln!(out, "chrom\tstart\tend\tn_sites\tcase_mean\tcontrol_mean\tdelta\tpadj\tgenes")?;
+        for d in dmrs {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{:.2}\t{:.2}\t{:.2}\t{:.6e}\t{}",
+                d.chrom,
+                d.start,
+                d.end,
+                d.n_sites,
+                d.case_mean,
+                d.control_mean,
+                d.delta,
+                d.padj,
+                d.genes.join(",")
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// `single_cells.tsv`: cluster, UMAP position and doublet score of every cell.
+/// Removed doublets have no cluster.
 pub fn write_cells(s: &SingleCellSummary, dir: &Path) -> Result<()> {
     write_table(dir, "single_cells.tsv", |out| {
-        writeln!(out, "barcode\tcluster{}", if s.umap.is_some() { "\tumap_1\tumap_2" } else { "" })?;
+        let umap = if s.umap.is_some() { "\tumap_1\tumap_2" } else { "" };
+        let doublets = if s.doublet_calls.is_some() { "\tdoublet_score\tdoublet" } else { "" };
+        writeln!(out, "barcode\tcluster{umap}{doublets}")?;
         for (i, (barcode, cluster)) in s.barcodes.iter().zip(&s.clusters).enumerate() {
             write!(out, "{barcode}\t{cluster}")?;
             if let Some(u) = &s.umap {
                 write!(out, "\t{:.4}\t{:.4}", u[i][0], u[i][1])?;
             }
+            if let Some(d) = &s.doublet_calls {
+                write!(out, "\t{:.4}\t{}", d[i].0, d[i].1)?;
+            }
             writeln!(out)?;
+        }
+        for (barcode, score) in &s.removed_doublets {
+            let umap = if s.umap.is_some() { "\tNA\tNA" } else { "" };
+            writeln!(out, "{barcode}\tNA{umap}\t{score:.4}\ttrue")?;
         }
         Ok(())
     })

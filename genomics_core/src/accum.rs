@@ -179,6 +179,8 @@ impl BatchAccum for GenomicsAccum {
         let msi = Some(compute_msi(&self.all_variants));
         let cosmic_signatures = Some(crate::cosmic::compute_mutational_signatures(&self.all_variants));
 
+        let sample_qc = crate::sample_qc::sample_qc(&self.all_variants);
+
         Ok(GenomicsSummary {
             total_variants: self.total,
             snp_count: self.snps,
@@ -203,6 +205,9 @@ impl BatchAccum for GenomicsAccum {
             n_filtered: 0,
             n_non_variant: 0,
             sample: None,
+            n_off_target: 0,
+            target_bp: None,
+            sample_qc,
         })
     }
 }

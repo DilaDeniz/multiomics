@@ -190,7 +190,22 @@ fn summary_cards(r: &Results, cfg: &Config) -> String {
         if g.n_filtered > 0 {
             stats.push(("Failed FILTER (left out)", thousands(g.n_filtered)));
         }
+        if g.target_bp.is_some() {
+            stats.push(("Outside the target regions (left out)", thousands(g.n_off_target)));
+        }
         out.push(card("Genomics", &stats));
+        if let Some(q) = g.sample_qc.as_ref().filter(|q| q.het_snvs + q.hom_snvs + q.x_sites > 0) {
+            let mut stats = vec![
+                ("Heterozygous SNVs", thousands(q.het_snvs)),
+                ("Homozygous SNVs", thousands(q.hom_snvs)),
+                ("Heterozygous / homozygous", opt(q.het_hom_ratio, |r| format!("{r:.2}"))),
+                ("Insertions / deletions", format!("{} / {}", thousands(q.insertions), thousands(q.deletions))),
+            ];
+            if let (Some(s), Some(f)) = (q.sex_chromosomes, q.x_het_fraction) {
+                stats.push(("Sex chromosomes", format!("{} ({} of chrX heterozygous)", s.as_str(), percent(f))));
+            }
+            out.push(card("Genotypes", &stats));
+        }
     }
     if let Some(t) = &r.transcriptomics {
         let share = t.expressed_genes as f64 / t.total_genes.max(1) as f64;

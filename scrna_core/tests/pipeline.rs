@@ -121,3 +121,30 @@ fn markers_and_umap_describe_the_same_types() {
     assert!(nearest_is_own.count() > CELLS * 9 / 10);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn removed_doublets_are_listed_and_not_clustered() {
+    let (dir, _) = simulate("doublets", [6.0; 3]);
+    let run = |remove_doublets| {
+        let opts = scrna_core::ScrnaOptions {
+            n_hvg: 300,
+            n_pca: 20,
+            umap_neighbors: None,
+            remove_doublets,
+            ..Default::default()
+        };
+        scrna_core::run_scrna_pipeline_with(&dir, &opts).unwrap()
+    };
+    let (kept, removed) = (run(false), run(true));
+    let n = kept.doublets.as_ref().unwrap().n_doublets;
+    let calls = kept.doublet_calls.as_ref().unwrap();
+    assert_eq!((calls.len(), calls.iter().filter(|c| c.1).count()), (CELLS, n));
+    assert!(kept.removed_doublets.is_empty());
+    assert!(n <= CELLS / 50, "{n} calls among single cells");
+
+    assert_eq!(removed.removed_doublets.len(), n);
+    assert_eq!(removed.n_cells_after_qc, CELLS);
+    assert_eq!((removed.barcodes.len(), removed.clusters.len()), (CELLS - n, CELLS - n));
+    assert!(removed.doublet_calls.unwrap().iter().all(|c| !c.1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
